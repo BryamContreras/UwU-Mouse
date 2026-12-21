@@ -65,8 +65,15 @@ internal class FreeFireCompensation(
             if(residual>0.0) high=position else low=position
             val square=position*position
             val derivative=(1.0+5.6*square)/(2.0+.224*square)
-            val candidate=position-residual/derivative
-            val next=if(candidate>low && candidate<high) candidate else low+(high-low)*.5
+            val step=residual/derivative
+            val candidate=position-step
+            val next=if(candidate>low && candidate<high) {
+                // F''(z) = 21.952 z / (2 + .224 z²)², whose magnitude is < 6.
+                // The Newton residual is at most 3 * step² in exact arithmetic.
+                // Leave room for rounding and keep checking large coordinates normally.
+                if(position<=4.0 && 64.0*step*step<=tolerance) return candidate*sign
+                candidate
+            } else low+(high-low)*.5
             if(next==position) return position*sign
             position=next
         }

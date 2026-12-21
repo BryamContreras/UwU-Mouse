@@ -216,6 +216,7 @@ struct Capture : std::enable_shared_from_this<Capture> {
     std::atomic<uint64_t> rateRevision{0};
     uint64_t appliedRateRevision=0;
     std::atomic<uint64_t> rawMouseSamples{0},rawInputRecords{0},nativeReadCalls{0},mouseEdgeFrames{0},keyFrames{0};
+    std::atomic<int64_t> maxMouseDispatchAgeNanos{0},maxMouseDispatchDurationNanos{0};
     int64_t armedAt=0;
     std::atomic<int64_t> deadline{0};
     std::atomic<bool> stopRequested{false},running{false},notified{false};
@@ -335,28 +336,43 @@ struct Capture : std::enable_shared_from_this<Capture> {
         if (wakeFd<0) throw std::runtime_error("input_stop_signal_unavailable");
         armedAt=monotonic(); deadline=armedAt+leaseNanos;
     }
+    void recordMouseDispatch(int64_t oldestEvent,int64_t started) {
+        // Only the reader writes these maxima. Status reads them concurrently.
+        const auto duration=monotonic()-started;
+        const auto age=started-oldestEvent;
+        if (age>maxMouseDispatchAgeNanos.load(std::memory_order_relaxed))
+            maxMouseDispatchAgeNanos.store(age,std::memory_order_relaxed);
+        if (duration>maxMouseDispatchDurationNanos.load(std::memory_order_relaxed))
+            maxMouseDispatchDurationNanos.store(duration,std::memory_order_relaxed);
+    }
     bool emit(JNIEnv* env,size_t slot,int64_t time,float dx,float dy,float vertical,float horizontal,int buttonMask,int scan,int state) {
         if (stopRequested) return false;
-        if (monotonic()>=deadline.load()) { stop("lease_expired"); return false; }
+        const int64_t started=monotonic();
+        if (started>=deadline.load()) { stop("lease_expired"); return false; }
         env->CallVoidMethod(receiver,frameMethod,static_cast<jlong>(id),static_cast<jint>(slot),static_cast<jlong>(time),dx,dy,vertical,horizontal,buttonMask,scan,state);
         if (env->ExceptionCheck()) { env->ExceptionClear(); stop("input_consumer_callback_failed"); return false; }
+        if (scan<0) recordMouseDispatch(time,started);
         return !stopRequested;
     }
     bool emitMouseBatch(JNIEnv* env,const uwu::RawMouseSample* samples,size_t count) {
-        if (stopRequested) return false;
-        if (monotonic()>=deadline.load()) { stop("lease_expired");return false; }
         if (count==1) {
             const auto& sample=samples[0];
             return emit(env,sample.slot,sample.time,sample.dx,sample.dy,sample.wheel,sample.horizontalWheel,
                 devices[sample.slot].reportedButtons,-1,-1);
         }
-        std::array<jint,uwu::MouseMotionBatcher::kCapacity> slots{};
-        std::array<jlong,uwu::MouseMotionBatcher::kCapacity> times{};
-        std::array<jfloat,uwu::MouseMotionBatcher::kCapacity> xs{},ys{};
+        if (stopRequested) return false;
+        const int64_t started=monotonic();
+        if (started>=deadline.load()) { stop("lease_expired");return false; }
+        // Only the first count elements are copied into the Java batch.
+        std::array<jint,uwu::MouseMotionBatcher::kCapacity> slots;
+        std::array<jlong,uwu::MouseMotionBatcher::kCapacity> times;
+        std::array<jfloat,uwu::MouseMotionBatcher::kCapacity> xs,ys;
+        int64_t oldestEvent=samples[0].time;
         double wheel=0,horizontal=0;
         for (size_t index=0;index<count;++index) {
             slots[index]=samples[index].slot;times[index]=samples[index].time;
             xs[index]=samples[index].dx;ys[index]=samples[index].dy;
+            oldestEvent=std::min(oldestEvent,samples[index].time);
             wheel+=samples[index].wheel;horizontal+=samples[index].horizontalWheel;
         }
         auto javaSlots=env->NewIntArray(static_cast<jsize>(count));
@@ -377,6 +393,7 @@ struct Capture : std::enable_shared_from_this<Capture> {
         if (javaXs) env->DeleteLocalRef(javaXs);
         if (javaYs) env->DeleteLocalRef(javaYs);
         if (failed) { env->ExceptionClear();stop("input_batch_consumer_failed");return false; }
+        recordMouseDispatch(oldestEvent,started);
         return !stopRequested;
     }
     bool flushMouse(JNIEnv* env,bool barrier=true) {
@@ -467,14 +484,18 @@ struct Capture : std::enable_shared_from_this<Capture> {
             input_event batch[64];
             while (attached && !stopRequested) {
                 if (!applyMouseRate(env)) break;
-                const auto emitBatch=[&](const auto* samples,size_t count){return emitMouseBatch(env,samples,count);};
-                if (!mouseBatcher.flushDue(monotonic(),emitBatch)) break;
-                const int64_t now=monotonic();
+                int64_t now=monotonic();
+                int64_t movementWait=mouseBatcher.waitNanos(now);
+                if (movementWait==0) {
+                    const auto emitBatch=[&](const auto* samples,size_t count){return emitMouseBatch(env,samples,count);};
+                    if (!mouseBatcher.flushDue(now,emitBatch)) break;
+                    now=monotonic();
+                    movementWait=mouseBatcher.waitNanos(now);
+                }
                 const int64_t remaining=deadline.load()-now;
                 if (remaining<=0) { stop("lease_expired"); break; }
                 // Stop and rate changes wake eventfd; an idle reader needs no ticker.
                 int64_t wait=remaining;
-                const int64_t movementWait=mouseBatcher.waitNanos(now);
                 if (movementWait>=0) wait=std::min(wait,movementWait);
                 const timespec timeout{static_cast<time_t>(wait/1'000'000'000LL),static_cast<long>(wait%1'000'000'000LL)};
                 const int ready=ppoll(watched.data(),watched.size(),&timeout,nullptr);
@@ -553,7 +574,7 @@ struct Capture : std::enable_shared_from_this<Capture> {
         if (!renewed) stop("lease_expired");
         return renewed && !stopRequested;
     }
-    std::string json() {
+    std::string json(bool includeDevices) {
         const auto delivered=mouseBatcher.deliveredSamples.load();
         const auto batches=mouseBatcher.batches.load();
         std::string result="{\"running\":"+std::string(running && !stopRequested && monotonic()<deadline.load()?"true":"false")+
@@ -565,9 +586,15 @@ struct Capture : std::enable_shared_from_this<Capture> {
             ",\"barrierFlushes\":"+std::to_string(mouseBatcher.barrierFlushes.load())+",\"discardedMotionSamples\":"+std::to_string(mouseBatcher.discardedSamples.load())+
             ",\"pendingMotionSamples\":"+std::to_string(mouseBatcher.pendingSamples.load())+",\"maxMotionBatchSamples\":"+std::to_string(mouseBatcher.maxBatchSamples.load())+
             ",\"rawInputRecords\":"+std::to_string(rawInputRecords.load())+",\"nativeReadCalls\":"+std::to_string(nativeReadCalls.load())+
-            ",\"mouseEdgeFrames\":"+std::to_string(mouseEdgeFrames.load())+",\"keyFrames\":"+std::to_string(keyFrames.load())+",\"devices\":[";
-        for (size_t index=0;index<devices.size();++index) { if (index) result+=','; result+=devices[index].json(); }
-        return result+"]}";
+            ",\"mouseEdgeFrames\":"+std::to_string(mouseEdgeFrames.load())+",\"keyFrames\":"+std::to_string(keyFrames.load())+
+            ",\"maxMouseDispatchAgeNanos\":"+std::to_string(maxMouseDispatchAgeNanos.load(std::memory_order_relaxed))+
+            ",\"maxMouseDispatchDurationNanos\":"+std::to_string(maxMouseDispatchDurationNanos.load(std::memory_order_relaxed));
+        if (includeDevices) {
+            result+=",\"devices\":[";
+            for (size_t index=0;index<devices.size();++index) { if (index) result+=','; result+=devices[index].json(); }
+            result+=']';
+        }
+        return result+'}';
     }
 };
 std::mutex registryMutex;
@@ -641,9 +668,9 @@ Java_dev_uwumouse_capture_nativeinput_ShellEvdevCapture_nativeStop(JNIEnv* env,j
     } catch (const std::exception& failure) { javaFailure(env,failure.what()); }
 }
 extern "C" JNIEXPORT jstring JNICALL
-Java_dev_uwumouse_capture_nativeinput_ShellEvdevCapture_nativeStatus(JNIEnv* env,jobject,jlong id) {
+Java_dev_uwumouse_capture_nativeinput_ShellEvdevCapture_nativeStatus(JNIEnv* env,jobject,jlong id,jboolean includeDevices) {
     try {
         shellOnly(); auto capture=lookup(id);
-        return env->NewStringUTF(capture?capture->json().c_str():"{\"running\":false,\"reason\":\"capture_closed\",\"devices\":[]}");
+        return env->NewStringUTF(capture?capture->json(includeDevices).c_str():"{\"running\":false,\"reason\":\"capture_closed\",\"devices\":[]}");
     } catch (const std::exception& failure) { javaFailure(env,failure.what()); return nullptr; }
 }

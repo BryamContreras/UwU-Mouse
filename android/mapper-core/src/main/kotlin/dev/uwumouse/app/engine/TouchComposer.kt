@@ -40,6 +40,10 @@ class TouchComposer(
     private val contacts = ArrayList<StoredContact>(maxContacts)
     private var moveBatch=false
     private var pendingMove=false
+    private var cameraTurnDelivered=false
+    private var fineTurnPending=false
+    private var fineTurnX=0f
+    private var fineTurnY=0f
     private var controlBoundary=false
     private var downTime = 0L
     private var lastEventTime = 0L
@@ -50,6 +54,8 @@ class TouchComposer(
     var lastError: String? = null
         private set
     var recoveryCandidateKnown:Boolean = true
+        private set
+    @Volatile var cameraTurnCheckpoints=0L
         private set
     val supportsCameraReset:Boolean get()=resetSink!=null
     val supportsTouchTransition:Boolean get()=transitionSink!=null
@@ -155,7 +161,7 @@ class TouchComposer(
     @Synchronized fun beginMoveBatch():Boolean {
         if(paused || releaseUnverified || moveBatch) return false
         recordSubmittedPositions()
-        moveBatch=true;pendingMove=false
+        moveBatch=true;pendingMove=false;cameraTurnDelivered=false
         return true
     }
 
@@ -225,7 +231,7 @@ class TouchComposer(
         return deliver(action)
     }
 
-    @Synchronized fun move(owner: String, x: Float, y: Float): Boolean {
+    @Synchronized fun move(owner: String, x: Float, y: Float, preserveCameraTurn:Boolean=false): Boolean {
         if (!ready(owner, x, y, continuingMove = true)) return false
         // A MOVE caused by this control cannot overwrite the pending camera/joystick
         // positions from before the control. Sample-to-sample motion outside the scope
@@ -235,6 +241,18 @@ class TouchComposer(
         if (index < 0) { lastError = "UNKNOWN_OWNER"; return false }
         val old = contacts[index]
         if (old.x == x && old.y == y) return true
+        val canTurn=preserveCameraTurn && owner==MappingEngine.CAMERA_OWNER && moveBatch && pendingMove &&
+            !cameraTurnDelivered
+        // Another finger can move between camera reports in the same batch.
+        // Only a camera sample or a submission can invalidate its pending peak.
+        if(fineTurnPending && !canTurn && owner==MappingEngine.CAMERA_OWNER) fineTurnPending=false
+        if(canTurn && prepareCameraTurn(old,x,y)) {
+            // Preserve the turning point before replacing it with the return sample. Allow
+            // one extra MOVE per drain, so noisy input cannot force one IPC per report.
+            if(!flushPendingMove() || paused) return false
+            cameraTurnDelivered=true
+            cameraTurnCheckpoints++
+        }
         old.x=x;old.y=y
         if(moveBatch) { pendingMove=true;return true }
         return deliver(MOVE)
@@ -361,7 +379,40 @@ class TouchComposer(
     }
 
     private fun recordSubmittedPositions() {
+        fineTurnPending=false
         for(contact in contacts) { contact.submittedX=contact.x;contact.submittedY=contact.y }
+    }
+
+    private fun prepareCameraTurn(contact:StoredContact,x:Float,y:Float):Boolean {
+        // At low gain, a real reversal can consist entirely of sub-quarter-pixel
+        // steps. Keep the original peak only while consecutive samples turn back.
+        val peakX=if(fineTurnPending) fineTurnX else contact.x
+        val peakY=if(fineTurnPending) fineTurnY else contact.y
+        fineTurnPending=false
+        val outboundX=peakX-contact.submittedX
+        val outboundY=peakY-contact.submittedY
+        val outboundSquared=outboundX*outboundX+outboundY*outboundY
+        if(outboundSquared<MIN_TURN_EXCURSION_SQUARED) return false
+        val incomingX=x-contact.x
+        val incomingY=y-contact.y
+        val incomingSquared=incomingX*incomingX+incomingY*incomingY
+        val projection=outboundX*incomingX+outboundY*incomingY
+        // At least 120 degrees from the outgoing direction. Squaring the projection
+        // after checking its sign avoids a square root on the input hot path.
+        if(projection>=0f || projection*projection<outboundSquared*incomingSquared*.25f) return false
+        val returnX=x-peakX
+        val returnY=y-peakY
+        if(returnX*returnX+returnY*returnY<MIN_TURN_STEP_SQUARED) {
+            fineTurnX=peakX
+            fineTurnY=peakY
+            fineTurnPending=true
+            return false
+        }
+        // The caller flushes the peak before storing the new endpoint. On a failed
+        // submission this also leaves the exact attempted coordinates for CANCEL.
+        contact.x=peakX
+        contact.y=peakY
+        return true
     }
 
     private fun hasChangedPositions():Boolean {
@@ -408,6 +459,7 @@ class TouchComposer(
 
     private fun flushPendingMove():Boolean {
         if(!pendingMove) return !paused
+        fineTurnPending=false
         // Clear before entering the sink: an ambiguous reply must retain the attempted
         // position, and a reentrant cancellation must never roll it back or replay it.
         pendingMove=false
@@ -449,6 +501,9 @@ class TouchComposer(
     }
 
     companion object {
+        // Ignore subpixel steering noise and excursions too small to justify a second IPC.
+        private const val MIN_TURN_EXCURSION_SQUARED=4f
+        private const val MIN_TURN_STEP_SQUARED=.0625f
         const val DOWN = 0
         const val UP = 1
         const val MOVE = 2

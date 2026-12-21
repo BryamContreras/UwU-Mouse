@@ -55,6 +55,34 @@ class InputQueueMotionCoalescingTest {
         assertEquals(0,queue.size)
     }
 
+    @Test fun synchronousConsumerReusesCoalescedStorageWithoutReplayingItsTail() {
+        val queue=queue()
+        val entry=InputQueueEntry(reuseCoalescedMotion=true)
+        assertTrue(queue.offerMotionBatch(batch(1,4),10L,1L,7))
+        assertTrue(queue.offerMotionBatch(batch(5,2),20L,1L,7))
+        assertTrue(queue.pollInto(entry))
+        val previous=requireNotNull(entry.motionBatch)
+        val previousTimes=previous.timesNanos
+        assertEquals(6,previous.movingSampleCount)
+
+        assertTrue(queue.offer(3,7,1f,-2f,30L,1L,7_000_000L))
+        assertTrue(queue.offerMotionBatch(RawMouseMotionBatch(longArrayOf(8_000_000L),floatArrayOf(0f),floatArrayOf(0f)),
+            40L,1L,7))
+        assertTrue(queue.pollInto(entry))
+        val current=requireNotNull(entry.motionBatch)
+        assertSame(previous,current)
+        assertEquals(2,current.size)
+        assertEquals(1,current.movingSampleCount)
+        assertEquals(8_000_000L,entry.lastSampleTimeNanos)
+        assertArrayEquals(longArrayOf(7_000_000L,8_000_000L),current.timesNanos)
+        assertArrayEquals(LongArray(6) { (it+1)*1_000_000L },previousTimes)
+        assertEquals(1f,current.filteredXSum { dx,_ -> dx },0f)
+        assertEquals(-2f,current.ySum(),0f)
+        val delivered=mutableListOf<Long>()
+        assertTrue(current.deliverMotion { _,_,time -> delivered+=time;true })
+        assertEquals(listOf(7_000_000L),delivered)
+    }
+
     @Test fun buttonKeyModeEpochAndGenerationRemainFifoBarriers() {
         val queue=queue()
         fun motion(index:Int,epoch:Int=7,run:Long=4L) {

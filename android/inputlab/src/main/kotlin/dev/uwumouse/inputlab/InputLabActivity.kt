@@ -614,6 +614,12 @@ private class ObserverView(
         val publicationOrder = SNAPSHOT_ORDER.incrementAndGet()
         val windowLocation = IntArray(2)
         getLocationOnScreen(windowLocation)
+        // The bounded deques change on every touch. Their elements contain only
+        // immutable callback values, so the writer can encode these copies later.
+        val capturedSamples = samples.toList()
+        val capturedTransitions = transitions.toList()
+        val historyIncluded = moveHistoryProbeEnabled && (reason != "passive" || active.isEmpty())
+        val capturedHistory = if (historyIncluded) moveHistory.toList() else emptyList()
         val summary = JSONObject().apply {
             put("schemaVersion", 2)
             put("observationId", observationId)
@@ -645,7 +651,6 @@ private class ObserverView(
             put("movementSamples", movementSamples)
             // Defer serializing additional positions during a held gesture. The
             // passive snapshot after release still publishes the retained path.
-            val historyIncluded = moveHistoryProbeEnabled && (reason != "passive" || active.isEmpty())
             put("moveHistory", JSONObject().apply {
                 put("enabled", moveHistoryProbeEnabled)
                 put("positionsIncluded", historyIncluded)
@@ -666,9 +671,6 @@ private class ObserverView(
                         put("maxGapEndReceiptNanos", maxMoveGapEndReceiptNanos)
                     })
                 }
-                put("samples", JSONArray().apply {
-                    if (historyIncluded) moveHistory.forEach { put(it.json()) }
-                })
             })
             put("maxContacts", maxContacts)
             put("partialReleases", partialReleases)
@@ -683,9 +685,7 @@ private class ObserverView(
             put("wheelEvents", wheelEvents)
             put("mouseButtonEvents", mouseButtonEvents)
             put("retainedSampleLimit", MAX_SAMPLES)
-            put("samples", JSONArray().apply { samples.forEach { put(it.json()) } })
             put("retainedTransitionLimit", MAX_TRANSITIONS)
-            put("transitions", JSONArray().apply { transitions.forEach { put(it.json()) } })
             put("omittedSamples", sequence - samples.size)
             put("omittedTransitions", touchTransitions - transitions.size)
             put("lastReceivedEvent", samples.peekLast()?.json() ?: JSONObject.NULL)
@@ -693,7 +693,6 @@ private class ObserverView(
             put("latencyProbe", latencyProbe.snapshot(includeActiveSamples = reason != "passive"))
             put("limitations", "Event-to-receipt timing only. Origin physical/injected not inferred. No mapper communication.")
         }
-        val payload = summary.toString(2)
         val filesDirectory = context.filesDir
         val snapshotSequence = sequence
         val snapshotPending = active.size
@@ -701,6 +700,14 @@ private class ObserverView(
         dirty = false
         snapshotWriter.execute {
             try {
+                // Ownership of summary transfers to this single writer. Formatting
+                // the full observation on the UI thread would delay MOVE callbacks.
+                summary.getJSONObject("moveHistory").put("samples", JSONArray().apply {
+                    capturedHistory.forEach { put(it.json()) }
+                })
+                summary.put("samples", JSONArray().apply { capturedSamples.forEach { put(it.json()) } })
+                summary.put("transitions", JSONArray().apply { capturedTransitions.forEach { put(it.json()) } })
+                val payload = summary.toString(2)
                 // A closing Activity may still drain IO while a new Activity starts. Older
                 // observations must never overwrite a newer snapshot or share its temp file.
                 val published = synchronized(SNAPSHOT_PUBLICATION_LOCK) {

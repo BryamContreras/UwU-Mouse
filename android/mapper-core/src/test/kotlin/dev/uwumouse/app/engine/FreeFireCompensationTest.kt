@@ -4,6 +4,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FreeFireCompensationTest {
+    @Test fun smallHorizontalStepsStayOnTheCalibratedCurveAcrossTheShortcutBoundary() {
+        // Evaluate the forward integral independently of the inverse and its stopping rule.
+        val root=kotlin.math.sqrt(.112)
+        for(width in listOf(720.0,2316.0,3088.0,8192.0)) {
+            val anchor=width*.67
+            val axis=FreeFireCompensation(anchor,width,666_666.0)
+            for(normalized in listOf(-4.01,-3.99,-.5,-.01,0.0,.5,3.99,4.01)) {
+                axis.reset()
+                var input=width*(25*normalized-24.5*kotlin.math.atan(normalized*root)/root)
+                axis.advance(input)
+                repeat(512) { index ->
+                    val counts=(index%17-8)*.125
+                    input+=counts
+                    val position=(axis.advance(counts)-anchor)/width
+                    val recovered=width*(25*position-24.5*kotlin.math.atan(position*root)/root)
+                    assertEquals(input,recovered,1e-10+5e-15*kotlin.math.abs(input)+1e-9)
+                }
+            }
+        }
+    }
+
     @Test fun equalOppositeFlicksAndTheirPartitionsHaveNoAccumulatingResidue() {
         val axis=FreeFireCompensation(1286.4,1920.0,666_666.0)
         for(amplitude in listOf(.175,.7,7.0,70.0,280.0,7000.0)) {

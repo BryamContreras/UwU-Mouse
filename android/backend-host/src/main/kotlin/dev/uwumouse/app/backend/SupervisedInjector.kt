@@ -94,10 +94,37 @@ class SupervisedInjector(private val context: Context,private val identity:Backe
     private var lastWorkerPid=0
     private var lastRecoveryFrame:TouchFrame?=null
     private var liveCancellationAccepted=false
+    private data class TouchFailure(
+        val sessionId:Long,
+        val workerGeneration:Long,
+        val targetUid:Int,
+        val displayId:Int,
+        val stage:String,
+        val reason:String,
+        val observedUptimeMs:Long,
+        val attempted:TouchFrame,
+        val lastConfirmed:TouchFrame?,
+    ) {
+        private fun TouchFrame.toStatus()=Bundle().apply {
+            putInt("action",action);putLong("downTime",downTime);putLong("eventTime",eventTime)
+            putIntArray("ids",ids.copyOf());putFloatArray("xs",xs.copyOf());putFloatArray("ys",ys.copyOf())
+        }
+
+        fun toStatus()=Bundle().apply {
+            putLong("sessionId",sessionId);putLong("workerGeneration",workerGeneration)
+            putInt("targetUid",targetUid);putInt("displayId",displayId);putString("stage",stage)
+            putString("reason",reason);putLong("observedUptimeMs",observedUptimeMs)
+            putBundle("attempted",attempted.toStatus());putBundle("lastConfirmed",lastConfirmed?.toStatus())
+        }
+    }
+    private var firstTouchFailure:TouchFailure?=null
     // Cold diagnostic snapshots only. Injection already owns this object's monitor, so
     // recording a duration requires no extra locks, tasks or per-sample allocations.
     private val focusTimes=LongArray(512)
     private val pipeTimes=LongArray(512)
+    private val moveTiming=TouchStageTiming()
+    private val downTiming=TouchStageTiming(recordDowns=true)
+    private val maintenanceFocusTiming=MaintenanceFocusTiming()
     private var focusTimingCount=0L
     private var pipeTimingCount=0L
     private var timingSessionId=0L
@@ -344,7 +371,7 @@ class SupervisedInjector(private val context: Context,private val identity:Backe
         val identity=Binder.clearCallingIdentity()
         return try {
             val result=runCatching {
-                val info=requireNotNull(focusMethod.invoke(taskManager))
+                val info=requireNotNull(queryMaintenanceFocus(MaintenanceFocusTiming.APPLICATION_FOCUS))
                 val top=focusPackage(info)
                 val displayId=focusDisplay(info)
                 Bundle().apply {
@@ -384,9 +411,18 @@ class SupervisedInjector(private val context: Context,private val identity:Backe
         }
         if(!authorizedWindow) return false
         return privileged { runCatching {
-            val task=requireNotNull(focusMethod.invoke(taskManager))
+            val task=requireNotNull(queryMaintenanceFocus(MaintenanceFocusTiming.CAPTURE_CONTEXT))
             focusPackage(task)==packageName && focusDisplay(task)==displayId
         }.getOrDefault(false) }
+    }
+
+    private fun queryMaintenanceFocus(kind:Int):Any? {
+        val started=SystemClock.elapsedRealtimeNanos()
+        return try {
+            focusMethod.invoke(taskManager)
+        } finally {
+            maintenanceFocusTiming.record(started,SystemClock.elapsedRealtimeNanos(),kind)
+        }
     }
     @Synchronized override fun startCapture(client:IPhysicalInputCallback,displayId:Int,targetPackage:String,
                                            mouse:Boolean,keyboard:Boolean):Bundle =
@@ -513,9 +549,11 @@ class SupervisedInjector(private val context: Context,private val identity:Backe
         val identity=Binder.clearCallingIdentity()
         return try { block() } finally { Binder.restoreCallingIdentity(identity) }
     }
-    private fun focused():Boolean=privileged {
+    private fun focused():Boolean=focusedOn(targetPackage,journal.displayId)
+
+    private fun focusedOn(packageName:String,displayId:Int):Boolean=privileged {
         runCatching { val info=requireNotNull(focusMethod.invoke(taskManager))
-            focusPackage(info)==targetPackage && focusDisplay(info)==journal.displayId }.getOrDefault(false)
+            focusPackage(info)==packageName && focusDisplay(info)==displayId }.getOrDefault(false)
     }
     /** Query failure/null focus never establishes that Android switched away from this stream. */
     private fun focusDefinitelyElsewhere():Boolean=privileged {
@@ -762,30 +800,56 @@ class SupervisedInjector(private val context: Context,private val identity:Backe
         }
         timingSessionId=id
         focusTimingCount=0L; pipeTimingCount=0L
+        moveTiming.reset()
+        downTiming.reset()
+        firstTouchFailure=null
         return id
     }
     @Synchronized override fun inject(sessionId:Long,action:Int,downTime:Long,eventTime:Long,ids:IntArray,xs:FloatArray,ys:FloatArray):Boolean {
         authorize()
         if(state!="ACTIVE" || client?.asBinder()?.isBinderAlive!=true) return false
+        // Late work from an abandoned generation cannot pause the current capture or reach focus IO.
+        val geometry=journal.geometryFor(sessionId) ?: return false
+        val frame=TouchFrame(action,downTime,eventTime,ids,xs,ys)
         if(captureRequired && nativeCapture?.active!=true) {
+            recordTouchFailure(sessionId,frame,"admission","capture_lost")
             releaseInternal();state="PAUSED_CAPTURE_LOST";return false
         }
         val focusStart=SystemClock.elapsedRealtimeNanos()
+        var focusEnd=focusStart
         val targetFocused=try { focused() } finally {
-            focusTimes[(focusTimingCount++ and 511L).toInt()]=SystemClock.elapsedRealtimeNanos()-focusStart
+            focusEnd=SystemClock.elapsedRealtimeNanos()
+            focusTimes[(focusTimingCount++ and 511L).toInt()]=focusEnd-focusStart
         }
-        if(!targetFocused) { releaseInternal(); state="PAUSED_FOCUS"; return false }
+        if(!targetFocused) {
+            recordTouchFailure(sessionId,frame,"admission","focus_unconfirmed")
+            releaseInternal();state="PAUSED_FOCUS";return false
+        }
         val now=SystemClock.uptimeMillis()
+        if(eventTime>now || now-eventTime>=5000) recordTouchFailure(sessionId,frame,"admission","invalid_event_time")
         require(eventTime<=now && now-eventTime<5000)
-        val frame=TouchFrame(action,downTime,eventTime,ids,xs,ys)
-        if(!journal.prepare(sessionId,frame)) return false
+        if(!journal.prepare(sessionId,frame)) {
+            recordTouchFailure(sessionId,frame,"admission","journal_rejected")
+            return false
+        }
         return try {
             val pipeStart=SystemClock.elapsedRealtimeNanos()
-            val accepted=try { send(frame,sessionId,1) } finally {
-                pipeTimes[(pipeTimingCount++ and 511L).toInt()]=SystemClock.elapsedRealtimeNanos()-pipeStart
+            var pipeEnd=pipeStart
+            val accepted=try { send(frame,sessionId,1,geometry=geometry) } finally {
+                pipeEnd=SystemClock.elapsedRealtimeNanos()
+                pipeTimes[(pipeTimingCount++ and 511L).toInt()]=pipeEnd-pipeStart
             }
             journal.acknowledged(sessionId,frame,accepted)
-            if(accepted) { injected++;markSessionActivity(sessionId) } else scheduleRecovery("INJECTION_REJECTED")
+            if(accepted) {
+                injected++
+                markSessionActivity(sessionId)
+                if(action==MotionEvent.ACTION_MOVE || action==MotionEvent.ACTION_DOWN) {
+                    val timing=connection?.lastTouchTiming
+                    val history=if(action==MotionEvent.ACTION_MOVE) moveTiming else downTiming
+                    if(timing!=null) history.accepted(downTime,eventTime,focusStart,focusEnd,pipeStart,
+                        timing.frameworkStartNanos,timing.frameworkEndNanos,pipeEnd,SystemClock.elapsedRealtimeNanos())
+                }
+            } else scheduleRecovery("INJECTION_REJECTED")
             accepted
         } catch(e:Exception) { journal.fail(sessionId); scheduleRecovery("WORKER_PIPE: ${e.javaClass.simpleName}"); false }
     }
@@ -1161,6 +1225,7 @@ class SupervisedInjector(private val context: Context,private val identity:Backe
         val id=++nextSession
         val frame=TouchFrame(3,downTime,SystemClock.uptimeMillis(),ids,xs,ys)
         check(journal.adoptForRecovery(id,width,height,targetUid,frame,policy)) { "No se puede adoptar el gesto" }
+        firstTouchFailure=null
         forceStopped=false
         attachClient(client); state="RECOVERING"; lastDetection=SystemClock.uptimeMillis()
         ensureWorker()
@@ -1281,26 +1346,92 @@ class SupervisedInjector(private val context: Context,private val identity:Backe
         } },"UwuWorkerDeath").apply { isDaemon=true; start() }
         Log.i("UwuSupervisor","worker_started generation=$generation pid=$lastWorkerPid uptime=${SystemClock.uptimeMillis()}")
     }
-    private fun send(frame:TouchFrame,sid:Long,mode:Int,afterWriteBeforeAck:(()->Unit)?=null):Boolean {
+    private fun recordTouchFailure(sid:Long,frame:TouchFrame,stage:String,reason:String) {
+        if(firstTouchFailure!=null || frame.action and 255==3) return
         val snapshot=journal.snapshot()
+        if(snapshot.sessionId!=sid) return
+        val attempted=snapshot.attempted ?: frame.copy(ids=frame.ids.copyOf(),xs=frame.xs.copyOf(),ys=frame.ys.copyOf())
+        firstTouchFailure=TouchFailure(sid,workerGeneration,snapshot.targetUid,snapshot.displayId,stage,reason,
+            SystemClock.uptimeMillis(),attempted,snapshot.lastConfirmed)
+        Log.w("UwuSupervisor","first_touch_failure sid=$sid worker=$workerGeneration stage=$stage reason=$reason action=${frame.action} attemptedEvent=${frame.eventTime} lastConfirmedEvent=${snapshot.lastConfirmed?.eventTime}")
+    }
+
+    private class WorkerInjectionException:IOException("Android touch invocation failed without a definitive result")
+
+    private fun send(frame:TouchFrame,sid:Long,mode:Int,afterWriteBeforeAck:(()->Unit)?=null,
+                     geometry:RecoveryGeometry?=null):Boolean {
         val fault=if(mode==1 && frame.action and 255 == faultAction) faultStage else 0
         if(fault!=0) { faultAction=-1; faultStage=0 }
-        val worker=requireNotNull(connection)
-        check(worker.displayId==snapshot.displayId) { "Worker display no longer matches the original gesture" }
-        return worker.send(sid,frame,snapshot.width,snapshot.height,mode,fault,afterWriteBeforeAck)
+        val reply=try {
+            val dimensions=geometry ?: checkNotNull(journal.geometryFor(sid))
+            val worker=requireNotNull(connection)
+            check(worker.displayId==dimensions.displayId) { "Worker display no longer matches the original gesture" }
+            worker.send(sid,frame,dimensions.width,dimensions.height,mode,fault,afterWriteBeforeAck)
+        } catch(failure:Exception) {
+            recordTouchFailure(sid,frame,"transport","worker_exchange_failed")
+            throw failure
+        }
+        return when(reply) {
+            WorkerTouchReply.ACCEPTED -> true
+            WorkerTouchReply.ANDROID_REJECTED -> {
+                recordTouchFailure(sid,frame,"framework","android_rejected")
+                false
+            }
+            WorkerTouchReply.DIAGNOSTIC_REJECTED -> {
+                recordTouchFailure(sid,frame,"diagnostic","test_rejected")
+                false
+            }
+            WorkerTouchReply.ANDROID_EXCEPTION -> {
+                recordTouchFailure(sid,frame,"framework","android_exception")
+                // An invocation failure leaves delivery uncertain, so it must not become explicit
+                // negative-ACK provenance for one of the rejected-touch reconciliation paths.
+                throw WorkerInjectionException()
+            }
+        }
     }
     @Synchronized override fun armTestFault(action:Int,stage:Int) {
         authorize(); require(action in intArrayOf(0,1,2,3,5,6) && stage in 1..3)
         faultAction=action; faultStage=stage
     }
-    @Synchronized override fun status():Bundle {
-        authorize(); val snap=journal.snapshot()
-        fun milliseconds(values:LongArray,count:Long):DoubleArray {
-            if(count==0L) return doubleArrayOf()
-            val sorted=values.copyOf(minOf(count,values.size.toLong()).toInt()).apply { sort() }
-            return doubleArrayOf(.50,.95,.99).map { sorted[((sorted.size-1)*it).toInt()]/1e6 }.toDoubleArray()
+    private data class StatusSnapshot(
+        val bundle:Bundle,
+        val packageName:String,
+        val displayId:Int,
+        val captureId:Long,
+        val focus:LongArray,
+        val pipe:LongArray,
+    )
+
+    override fun status():Bundle {
+        authorize()
+        val snapshot=collectStatus()
+        // Diagnostic sorting and the slow platform query need no injection/recovery lock.
+        // Focus here describes the captured target, independent of the live admission query.
+        val focused=focusedOn(snapshot.packageName,snapshot.displayId)
+        // Capture status can wait for a lease renewal's own focus query. Keep that wait out
+        // of the injection monitor and omit a snapshot from a replacement capture generation.
+        val capture=nativeCapture?.status()?.takeIf { it.getLong("captureId")==snapshot.captureId }
+        return snapshot.bundle.apply {
+            putBoolean("targetFocused",focused)
+            putBundle("nativeCapture",capture)
+            putLongArray("windowDumpTiming",windowContexts.dumpTimingSnapshot())
+            putLongArray("maintenanceFocusTiming",maintenanceFocusTiming.snapshot())
+            putBoolean("injectPermission",context.checkPermission("android.permission.INJECT_EVENTS",Process.myPid(),Process.myUid())==PackageManager.PERMISSION_GRANTED)
+            putDoubleArray("focusMs",percentilesMillis(snapshot.focus))
+            putDoubleArray("pipeMs",percentilesMillis(snapshot.pipe))
         }
-        return Bundle().apply {
+    }
+
+    private fun percentilesMillis(samples:LongArray):DoubleArray {
+        if(samples.isEmpty()) return doubleArrayOf()
+        samples.sort()
+        val last=samples.lastIndex
+        return doubleArrayOf(samples[(last*.50).toInt()]/1e6,samples[(last*.95).toInt()]/1e6,samples[(last*.99).toInt()]/1e6)
+    }
+
+    @Synchronized private fun collectStatus():StatusSnapshot {
+        val snap=journal.snapshot()
+        val bundle=Bundle().apply {
             putInt("protocol",4); putInt("uid",Process.myUid()); putInt("supervisorPid",Process.myPid()); putInt("workerPid",lastWorkerPid)
             putBoolean("captureSupported",nativeCapture!=null)
             putBoolean("nativeCaptureRateSupported",nativeCapture!=null)
@@ -1319,7 +1450,6 @@ class SupervisedInjector(private val context: Context,private val identity:Backe
             putString("trustedCursorError",visualCursor.error)
             putString("captureProvider","native-evdev")
             putString("captureError",captureFailure)
-            putBundle("nativeCapture",nativeCapture?.status())
             putBoolean("keyReleaseUnverified",keyReleaseUnverified)
             putInt("forwardedKeys",forwardedKeys.size)
             putString("windowDumpTransport",windowContexts.activeDumpTransport)
@@ -1359,19 +1489,22 @@ class SupervisedInjector(private val context: Context,private val identity:Backe
             putBoolean("explicitRejectedPointerUp",snap.explicitRejectedPointerUp)
             putBoolean("sessionRecoverySupported",true)
             putBoolean("releaseUnverified",snap.state==RecoveryInjectionState.RECOVERY_NEEDED)
-            putBoolean("injectPermission",context.checkPermission("android.permission.INJECT_EVENTS",Process.myPid(),Process.myUid())==PackageManager.PERMISSION_GRANTED)
             putInt("targetUid",targetUid); putInt("displayId",snap.displayId); putInt("source",4098); putInt("deviceId",0); putInt("effectiveDeviceId",-1)
-            putBoolean("targetFocused",focused()); putString("focusError",""); putBoolean("targeted",true); putInt("maxContacts",10)
+            putString("focusError",""); putBoolean("targeted",true); putInt("maxContacts",10)
             putLong("timingSessionId",timingSessionId)
             putLong("focusTimingCount",focusTimingCount); putLong("pipeTimingCount",pipeTimingCount)
-            putDoubleArray("focusMs",milliseconds(focusTimes,focusTimingCount))
-            putDoubleArray("pipeMs",milliseconds(pipeTimes,pipeTimingCount))
+            putBundle("moveTiming",moveTiming.status())
+            putBundle("downTiming",downTiming.status())
             putString("error",error); putLong("injected",injected); putInt("recoveryAttempts",recoveryAttempts); putInt("recoveredCount",recoveredCount)
             putLong("detectedUptime",lastDetection); putLong("recoveredUptime",lastRecovery); putLong("uptimeMs",SystemClock.uptimeMillis())
+            firstTouchFailure?.let { putBundle("firstTouchFailure",it.toStatus()) }
             val f=snap.attempted ?: snap.activeFrame ?: snap.lastConfirmed
             f?.let { putInt("lastAction",it.action); putLong("downTime",it.downTime); putLong("lastEventTime",it.eventTime); putIntArray("ids",it.ids); putFloatArray("xs",it.xs); putFloatArray("ys",it.ys) }
             lastRecoveryFrame?.let { putIntArray("recoveryIds",it.ids); putLong("recoveryDownTime",it.downTime); putLong("recoveryEventTime",it.eventTime) }
         }
+        return StatusSnapshot(bundle,targetPackage,snap.displayId,nativeCapture?.activeId ?: 0L,
+            focusTimes.copyOf(minOf(focusTimingCount,focusTimes.size.toLong()).toInt()),
+            pipeTimes.copyOf(minOf(pipeTimingCount,pipeTimes.size.toLong()).toInt()))
     }
     override fun shutdown() {
         authorize()

@@ -9,6 +9,8 @@ enum class RecoveryInjectionState {
     IDLE, ACTIVE, RECOVERY_NEEDED, RECOVERY_ADMITTED, STOPPED,
 }
 
+data class RecoveryGeometry(val width: Int, val height: Int, val displayId: Int)
+
 data class RecoverySnapshot(
     val sessionId: Long,
     val width: Int,
@@ -52,7 +54,7 @@ data class RecoverySnapshot(
  * ambiguous: the attempted event may already have reached InputDispatcher. Recovery therefore
  * keeps its complete pointer set, including a pointer being added or lifted. A successful
  * POINTER_UP instead records the post-event set. No method reconstructs physical held inputs.
- * All returned and stored frames own their arrays; callers cannot mutate the recovery record.
+ * The journal owns its retained arrays. All externally returned frames are detached.
  */
 class RecoveryJournal(
     val displayId: Int = 0,
@@ -60,8 +62,9 @@ class RecoveryJournal(
     private val deviceId: Int = 0,
 ) {
     private var sessionId = 0L
-    private var width = 0
-    private var height = 0
+    private var geometry = RecoveryGeometry(0, 0, displayId)
+    private val width: Int get() = geometry.width
+    private val height: Int get() = geometry.height
     private var targetUid = -1
     private var state = RecoveryInjectionState.IDLE
     private var lastConfirmed: TouchFrame? = null
@@ -94,8 +97,7 @@ class RecoveryJournal(
             activeFrame != null || attempted != null || state == RecoveryInjectionState.RECOVERY_NEEDED
         ) return false
         this.sessionId = sessionId
-        this.width = width
-        this.height = height
+        geometry = RecoveryGeometry(width, height, displayId)
         this.targetUid = targetUid
         this.coordinatePolicy = coordinatePolicy
         state = RecoveryInjectionState.ACTIVE
@@ -117,6 +119,10 @@ class RecoveryJournal(
     /** A timeout already dequeued by Android must not expire a newer or recovering session. */
     @Synchronized fun canExpire(sessionId: Long): Boolean =
         sessionId == this.sessionId && state == RecoveryInjectionState.ACTIVE
+
+    /** Immutable wire geometry without copying the retained touch frames. */
+    @Synchronized fun geometryFor(sessionId: Long): RecoveryGeometry? =
+        geometry.takeIf { sessionId > 0 && sessionId == this.sessionId }
 
     /** Recheck immutable operation ownership without copying any contact/frame arrays. */
     @Synchronized fun ownsActiveOperation(original:RecoverySnapshot):Boolean =
@@ -147,8 +153,7 @@ class RecoveryJournal(
             cancelFrame.eventTime < lastEventTime
         ) return false
         sessionId = newSid
-        this.width = width
-        this.height = height
+        geometry = RecoveryGeometry(width, height, displayId)
         this.targetUid = targetUid
         this.coordinatePolicy = coordinatePolicy
         state = RecoveryInjectionState.RECOVERY_NEEDED
@@ -211,7 +216,7 @@ class RecoveryJournal(
             return failed
         }
         val admitted = requireNotNull(attempted)
-        lastConfirmed = admitted.detached()
+        lastConfirmed = admitted
         activeFrame = postEvent(admitted)
         attempted = null
         if (admitted.action and 0xff == TouchComposer.CANCEL) {
@@ -565,9 +570,15 @@ class RecoveryJournal(
                            coordinatePolicy:TouchCoordinatePolicy=this.coordinatePolicy,
                            recoveryCancellation:Boolean=false): Boolean {
         val count = frame.ids.size
-        return count in 1..10 && frame.xs.size == count && frame.ys.size == count &&
-            frame.ids.all { it in 0..9 } && frame.ids.toSet().size == count &&
-            coordinatePolicy.allowsCoordinates(frame,width,height,previous,recoveryCancellation) &&
+        if (count !in 1..10 || frame.xs.size != count || frame.ys.size != count) return false
+        var usedIds = 0
+        for (id in frame.ids) {
+            if (id !in 0..9) return false
+            val bit = 1 shl id
+            if (usedIds and bit != 0) return false
+            usedIds = usedIds or bit
+        }
+        return coordinatePolicy.allowsCoordinates(frame,width,height,previous,recoveryCancellation) &&
             frame.downTime >= 0 && frame.eventTime >= frame.downTime
     }
 
@@ -582,7 +593,9 @@ class RecoveryJournal(
                 ys = frame.ys.without(index),
             )
         }
-        else -> frame.detached().copy(action = TouchComposer.MOVE)
+        TouchComposer.MOVE -> frame
+        // Both records are journal-owned. Only POINTER_UP needs a different set of arrays.
+        else -> frame.copy(action = TouchComposer.MOVE)
     }
 
     private fun TouchFrame.detached() = copy(ids = ids.copyOf(), xs = xs.copyOf(), ys = ys.copyOf())

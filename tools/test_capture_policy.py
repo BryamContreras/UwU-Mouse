@@ -31,7 +31,8 @@ def compiler_environment(build_dir, explicit):
     if os.name == "nt":
         vswhere = Path(environment.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
         if vswhere.is_file():
-            found = run([str(vswhere), "-latest", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"])
+            found = run([str(vswhere), "-latest", "-products", "*", "-requires",
+                         "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"])
             installation = found.stdout.strip()
             vcvars = Path(installation) / "VC/Auxiliary/Build/vcvars64.bat"
             if found.returncode == 0 and installation and vcvars.is_file():

@@ -97,6 +97,8 @@ data class CameraSpec(
         const val BOUNDED = "bounded"
         const val CONTINUOUS = "continuous"
         const val SMOOTH = "smooth"
+        const val MIN_SENSITIVITY = .01f
+        const val MAX_SENSITIVITY = 20f
         val CAPTURE_RATE_CHOICES_HZ: List<Int> = listOf(100,125,250,500,1000,0)
         // Existing profiles remain valid and retain their saved value until explicitly edited.
         val UPDATE_RATES_HZ: Set<Int> = (CAPTURE_RATE_CHOICES_HZ + listOf(60,90,120,144,240)).toSet()
@@ -212,7 +214,8 @@ object ProfileValidator {
             camera.y - camera.height / 2 >= 0 && camera.x + camera.width / 2 < 1 && camera.y + camera.height / 2 < 1,
             "La región de cámara debe quedar dentro del área")
         check(camera.sensitivityX.isFinite() && camera.sensitivityY.isFinite() &&
-            camera.sensitivityX in .01f..20f && camera.sensitivityY in .01f..20f, "Sensibilidad fuera del intervalo 0,01–20")
+            camera.sensitivityX in CameraSpec.MIN_SENSITIVITY..CameraSpec.MAX_SENSITIVITY &&
+            camera.sensitivityY in CameraSpec.MIN_SENSITIVITY..CameraSpec.MAX_SENSITIVITY, "Sensibilidad fuera del intervalo 0,01–20")
         val actions = profile.actions
         val macros = profile.macros
         check(profile.additionalActions.all { it.enabled }, "Las acciones adicionales deben estar activas")

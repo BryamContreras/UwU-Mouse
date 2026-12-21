@@ -47,6 +47,11 @@ historial y el total de posiciones históricas. Estos datos no permiten inferir 
 físicos del periférico.
 Mientras la Activity está reanudada, solicita un snapshot cada 500 ms, incluso sin
 eventos nuevos. El botón **Guardar resumen** y `onPause` también solicitan uno.
+El hilo de la vista copia las listas de muestras, transiciones e historial en
+el mismo instante que los contadores. Sus elementos conservan los valores
+inmutables del callback. El hilo de escritura convierte estas copias a JSON
+y formatea el texto completo para que la recepción de los siguientes toques
+pueda continuar. La sonda de dibujo mantiene su estado en el hilo de la vista.
 La escritura asíncrona mantiene solo una operación activa y una pendiente,
 sustituye resúmenes anteriores y publica el mismo contenido en
 `files/input-lab-live.json` y `files/input-lab-summary.json`. Incluye el resumen
@@ -100,3 +105,26 @@ Las listas completas se publican al terminar la ventana o solicitar un resumen;
 los snapshots pasivos durante la captura conservan solo metadatos del probe para
 reducir el coste de serialización. El modo queda desactivado por defecto. Instalar
 una actualización requiere la misma firma que el laboratorio instalado.
+
+## Retorno de la cámara en recorridos de ida y vuelta
+
+Desde la raíz del proyecto se puede analizar una o varias capturas completas
+del receptor de pruebas con informes UHID en pares equilibrados.
+
+```sh
+python tools/analyze_mouse_return.py RUTA_CAPTURA --output retorno.json
+```
+
+Cada directorio contiene `source-report.json`, `result.json`, `uwu-before.json`,
+`uwu-after.json`, `receiver-before.json` y `receiver-live.json`. La herramienta
+comprueba el recuento y el signo de los informes por sentido, la sesión de
+captura y la continuidad de la observación. Solo admite la cámara 9 como único
+contacto. Cruza las transiciones con la sonda y rechaza pérdidas, cancelaciones
+y secuencias incompletas. Un UP posterior al plazo de la sonda solo se admite
+si es el único evento adicional y coincide con el último evento y la última
+transición del receptor. Se marca con `finalReleaseAfterProbe`.
+
+El resultado contiene deltas por contacto y el balance total X e Y en píxeles.
+El reposicionamiento del dedo en el ancla queda fuera del balance. Conviene
+examinar todos los contactos, ya que los errores opuestos pueden cancelarse
+en la suma. La prueba no mide la orientación de la cámara dentro del juego.

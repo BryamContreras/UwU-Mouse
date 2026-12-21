@@ -12,8 +12,11 @@ data class InputQueueMetrics(
     val coalescedMotionEntries: Long = 0L,
 )
 
-/** Reused by the single consumer, never retained by the producer. */
-class InputQueueEntry {
+/**
+ * Reused by the single consumer, never retained by the producer. Opt in to recycled motion
+ * only if the consumer finishes reading motionBatch before polling this entry again.
+ */
+class InputQueueEntry(reuseCoalescedMotion: Boolean = false) {
     var type = 0
     var code = 0
     var x = 0.0
@@ -24,6 +27,8 @@ class InputQueueEntry {
     var lastSampleTimeNanos = NO_SAMPLE_TIME
     var sampleCount = 0
     var motionBatch: RawMouseMotionBatch? = null
+    internal val coalescedMotionStorage = if(reuseCoalescedMotion)
+        RawMouseMotionBatch.coalescedStorage(RawMouseMotionBatch.MAX_SAMPLES, reusable=true) else null
 
     companion object {
         const val NO_SAMPLE_TIME = Long.MIN_VALUE
@@ -114,10 +119,10 @@ class InputQueueBuffer {
 
     fun offerMotionBatch(batch: RawMouseMotionBatch, enqueuedAtNanos: Long, generation: Long,
                          pointerEpoch:Int=InputQueueEntry.NO_POINTER_EPOCH): Boolean {
-        if (!offer(8, pointerEpoch, 0f, 0f, enqueuedAtNanos, generation, batch.timesNanos.last())) return false
+        if (!offer(8, pointerEpoch, 0f, 0f, enqueuedAtNanos, generation, batch.lastSampleTimeNanos)) return false
         val index = (head + size - 1) % CAPACITY
         motionBatches[index] = batch
-        firstSamples[index] = batch.timesNanos.first()
+        firstSamples[index] = batch.firstSampleTimeNanos
         sampleCounts[index] = batch.size
         return true
     }
@@ -190,29 +195,33 @@ class InputQueueBuffer {
                 consumed++
             }
             if (consumed > 1) {
-                val sourceTimes = LongArray(samples)
-                val sourceXs = FloatArray(samples)
-                val sourceYs = FloatArray(samples)
+                val combined = entry.coalescedMotionStorage ?: RawMouseMotionBatch.coalescedStorage(samples)
                 var offset = 0
+                var moving = 0
                 for (position in 0 until consumed) {
                     val index = (head + position) % CAPACITY
                     val original = motionBatches[index]
                     if (original != null) {
-                        original.timesNanos.copyInto(sourceTimes, offset)
-                        original.xs.copyInto(sourceXs, offset)
-                        original.ys.copyInto(sourceYs, offset)
+                        original.timeStorage.copyInto(combined.timeStorage, offset, endIndex=original.size)
+                        original.xStorage.copyInto(combined.xStorage, offset, endIndex=original.size)
+                        original.yStorage.copyInto(combined.yStorage, offset, endIndex=original.size)
                         offset += original.size
+                        moving += original.movingSampleCount
                     } else {
-                        sourceTimes[offset] = lastSamples[index]
-                        sourceXs[offset] = xs[index].toFloat()
-                        sourceYs[offset] = ys[index].toFloat()
+                        combined.timeStorage[offset] = lastSamples[index]
+                        val x = xs[index].toFloat()
+                        val y = ys[index].toFloat()
+                        combined.xStorage[offset] = x
+                        combined.yStorage[offset] = y
+                        if(x!=0f || y!=0f) moving++
                         offset++
                     }
                 }
+                combined.setCoalescedSize(samples, moving)
                 entry.type = 8
-                entry.motionBatch = RawMouseMotionBatch(sourceTimes, sourceXs, sourceYs)
+                entry.motionBatch = combined
                 entry.sampleCount = samples
-                entry.lastSampleTimeNanos = sourceTimes.last()
+                entry.lastSampleTimeNanos = combined.lastSampleTimeNanos
                 coalescedMotionEntries += consumed - 1L
             }
         }
@@ -237,6 +246,6 @@ class InputQueueBuffer {
         const val CAPACITY = 256
         const val CAMERA_MERGE_WINDOW_NANOS = 8_000_000L
         const val CAMERA_MERGE_MAX_SAMPLES = 8
-        const val MOTION_BATCH_MAX_SAMPLES = 256
+        const val MOTION_BATCH_MAX_SAMPLES = RawMouseMotionBatch.MAX_SAMPLES
     }
 }

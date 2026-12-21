@@ -47,6 +47,10 @@ class BackendProvider : ContentProvider() {
             return try { Bundle().apply { putString("json", org.json.JSONObject(SessionController.status(requireNotNull(context))).toString()) } }
             finally { Binder.restoreCallingIdentity(identity) }
         }
+        if (method == "steadyCameraDrainSpacing") {
+            SessionController.configureSteadyCameraSpacing(requireNotNull(arg).toLong())
+            return Bundle().apply { putBoolean("accepted", true) }
+        }
         if(method=="displayResolutionStatus") {
             val displayId=requireNotNull(extras).getInt("displayId",-1)
             require(displayId>=0)
@@ -158,7 +162,11 @@ class BackendProvider : ContentProvider() {
                         else check(android.os.Handler(android.os.Looper.getMainLooper()).post(task))
                         task.get(5,TimeUnit.SECONDS)
                     }
-                    "labMapped" -> SessionController.testMappedLab(requireNotNull(context),extras?.getBoolean("automated",false) ?:false,extras?.getBoolean("hold",false) ?:false,extras?.getBoolean("precision",false) ?:false)
+                    "labMapped" -> SessionController.testMappedLab(requireNotNull(context),
+                        automated=extras?.getBoolean("automated",false) ?: false,
+                        holdContinuous=extras?.getBoolean("hold",false) ?: false,
+                        precision=extras?.getBoolean("precision",false) ?: false,
+                        mirrorCamera=extras?.getBoolean("mirrorCamera",false) ?: false)
                     "cameraTrial" -> SessionController.configureCameraTrial(requireNotNull(extras?.getString("strategy")))
                     "profileCameraMode" -> {
                         val mode=requireNotNull(extras?.getString("mode"))

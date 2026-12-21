@@ -55,16 +55,22 @@ class ControlBoundaryTraceTest {
             for(h in listOf(legacy,compact)) { h.camera(7f,-2f,11f);h.control(key=key,down=down) }
             sameTrace(legacy,compact)
             if(key!=51) {
-                // Existing joystick contact moves: first publish camera at the old joystick
-                // position, then publish the new diagonal/cardinal joystick position.
+                // Publish the turn and then the final camera point at the held joystick position.
+                // Only the final frame changes the diagonal/cardinal joystick position.
                 val changes=compact.frames.drop(before)
-                assertEquals(listOf(TouchComposer.MOVE,TouchComposer.MOVE),changes.map { it.action })
-                assertArrayEquals(changes[0].ids,changes[1].ids)
-                val joystick=changes[0].ids.indexOfFirst { it!=TouchCoordinatePolicy.CAMERA_ID }
-                assertTrue(changes[0].xs[joystick]!=changes[1].xs[joystick] || changes[0].ys[joystick]!=changes[1].ys[joystick])
-                val camera=changes[0].ids.indexOf(TouchCoordinatePolicy.CAMERA_ID)
-                assertEquals(changes[0].xs[camera],changes[1].xs[camera],0f)
-                assertEquals(changes[0].ys[camera],changes[1].ys[camera],0f)
+                assertEquals(List(3) { TouchComposer.MOVE },changes.map { it.action })
+                val (turn,cameraEndpoint,newJoystick)=changes
+                assertArrayEquals(turn.ids,cameraEndpoint.ids)
+                assertArrayEquals(cameraEndpoint.ids,newJoystick.ids)
+                val joystick=turn.ids.indexOfFirst { it!=TouchCoordinatePolicy.CAMERA_ID }
+                assertEquals(turn.xs[joystick],cameraEndpoint.xs[joystick],0f)
+                assertEquals(turn.ys[joystick],cameraEndpoint.ys[joystick],0f)
+                assertTrue(cameraEndpoint.xs[joystick]!=newJoystick.xs[joystick] ||
+                    cameraEndpoint.ys[joystick]!=newJoystick.ys[joystick])
+                val camera=turn.ids.indexOf(TouchCoordinatePolicy.CAMERA_ID)
+                assertTrue(turn.xs[camera]!=cameraEndpoint.xs[camera])
+                assertEquals(cameraEndpoint.xs[camera],newJoystick.xs[camera],0f)
+                assertEquals(cameraEndpoint.ys[camera],newJoystick.ys[camera],0f)
             }
         }
         assertEquals(2,compact.compactCalls) // First joystick DOWN and its final UP still use MOVE/edge transactions.

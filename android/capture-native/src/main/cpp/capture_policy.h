@@ -53,6 +53,7 @@ public:
     static constexpr size_t kCapacity=256;
     explicit MouseMotionBatcher(int rate=0) : rateHz_(rate) {
         if (rate<0 || rate>1000) throw std::invalid_argument("invalid_mouse_capture_rate");
+        periodNanos_=periodForRate(rate);
     }
 
     template<class Emit>
@@ -63,12 +64,12 @@ public:
         pendingSamples.store(count_,std::memory_order_relaxed);
         auto previous=maxBatchSamples.load(std::memory_order_relaxed);
         while (previous<count_ && !maxBatchSamples.compare_exchange_weak(previous,count_,std::memory_order_relaxed)) {}
-        return rateHz_.load(std::memory_order_relaxed)==0 || flushDue(now,emit);
+        return flushDue(now,emit);
     }
 
     template<class Emit>
     bool flushDue(int64_t now,const Emit& emit) {
-        return count_==0 || rateHz_.load(std::memory_order_relaxed)==0 ||
+        return count_==0 || periodNanos_==0 ||
             (hasPhase_ && now<nextDeadline_) || flush(now,emit,false);
     }
 
@@ -77,11 +78,12 @@ public:
         if (count_==0) return true;
         const auto count=count_;
         count_=0;pendingSamples.store(0,std::memory_order_relaxed);
-        const int rate=rateHz_.load(std::memory_order_relaxed);
-        if (rate>0) {
-            const int64_t period=(1'000'000'000LL+rate-1)/rate;
-            if (!hasPhase_) { hasPhase_=true;nextDeadline_=now+period; }
-            else if (now>=nextDeadline_) nextDeadline_+=((now-nextDeadline_)/period+1)*period;
+        if (periodNanos_>0) {
+            if (!hasPhase_) { hasPhase_=true;nextDeadline_=now+periodNanos_; }
+            else if (now>=nextDeadline_) {
+                const int64_t late=now-nextDeadline_;
+                nextDeadline_+=late<periodNanos_ ? periodNanos_ : (late/periodNanos_+1)*periodNanos_;
+            }
         }
         if (!emit(samples_.data(),count)) return false;
         deliveredSamples.fetch_add(count,std::memory_order_relaxed);
@@ -95,13 +97,14 @@ public:
         if (rate<0 || rate>1000) return false;
         if (rate==rateHz_.load(std::memory_order_relaxed)) return true;
         if (!flush(now,emit)) return false;
+        periodNanos_=periodForRate(rate);
         rateHz_.store(rate,std::memory_order_relaxed);
         hasPhase_=false;nextDeadline_=0;
         return true;
     }
 
     int64_t waitNanos(int64_t now) const {
-        if (count_==0 || rateHz_.load(std::memory_order_relaxed)==0) return -1;
+        if (count_==0 || periodNanos_==0) return -1;
         return hasPhase_?std::max<int64_t>(0,nextDeadline_-now):0;
     }
     int rate() const { return rateHz_.load(std::memory_order_relaxed); }
@@ -113,9 +116,15 @@ public:
     std::atomic<uint64_t> rawSamples{0},deliveredSamples{0},batches{0},barrierFlushes{0},discardedSamples{0};
     std::atomic<size_t> pendingSamples{0},maxBatchSamples{0};
 private:
+    static int64_t periodForRate(int rate) {
+        return rate==0 ? 0 : (1'000'000'000LL+rate-1)/rate;
+    }
+
     std::array<RawMouseSample,kCapacity> samples_{};
     size_t count_=0;
     std::atomic<int> rateHz_;
+    // Only the evdev reader uses the phase and its cached period. Status reads the atomic rate.
+    int64_t periodNanos_=0;
     bool hasPhase_=false;
     int64_t nextDeadline_=0;
 };

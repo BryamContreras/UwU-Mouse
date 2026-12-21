@@ -102,6 +102,33 @@ class WindowDumpParserTest {
     private fun parse(text: String = windows(window()), displayText: String = displays(0 to "123abc")) =
         WindowDumpParser.parse(text, displayText)
 
+    @Test fun longDiagnosticHistoryDoesNotChangeTheInventoryOrHideConflictingMetadata() {
+        val base = windows(window(), window(1, "abc", visible = false))
+        val tail = "  extension history 0123456789\n".repeat(10_000)
+        val reference = parse(base)
+        assertTrue(reference.valid)
+        assertEquals(reference, parse(base + tail))
+        assertEquals(reference, parse(base.replace("\n", "\r\n") + tail))
+        assertEquals(reference, parse(base + tail + "    log mTopFocusedDisplayId=1\n"))
+        for (duplicate in listOf("  mTopFocusedDisplayId=0", "  mTopFocusedDisplayId=2",
+                "  mGlobalConfiguration={}")) {
+            val rejected = parse(base + tail + duplicate)
+            assertFalse(rejected.valid)
+            assertTrue(rejected.windows.isEmpty())
+            assertEquals(parse(base + duplicate), rejected)
+        }
+        assertEquals("dump_too_large", parse(base + "x".repeat(4 * 1024 * 1024)).reason)
+    }
+
+    @Test fun markerInTitleCannotShortenTheInventoryOrSupplyMissingFocus() {
+        val text = windows(window().replace("private title", "mTopFocusedDisplayId=7"))
+        val tail = "x".repeat(90_000)
+        assertEquals(parse(), parse(text + tail))
+        assertFalse(parse(text.replace("  mTopFocusedDisplayId=0", "") + tail).valid)
+        assertFalse(parse(text.replace("isVisible=true", "isVisible=true isVisible=false") + tail).valid)
+        assertFalse(parse(windows(window()).replace("mTopFocusedDisplayId=0", "mTopFocusedDisplayId=0X") + tail).valid)
+    }
+
     @Test fun parsesApplicationMetadataWithoutRetainingTitleOrComponents() {
         val result = parse()
         assertTrue(result.valid)

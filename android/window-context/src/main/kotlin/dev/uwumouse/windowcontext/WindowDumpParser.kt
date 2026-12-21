@@ -76,6 +76,9 @@ object WindowDumpParser {
     private val nonTouchableFlag=Regex("\\bNOT_TOUCHABLE\\b")
     private val hexWindowFlags=Regex("(?m)^\\s+fl=([0-9a-fA-F]{1,8})[ \\t]*\\r?$")
     private val hexPrivateFlags=Regex("(?m)^\\s+pfl=([0-9a-fA-F]{1,8})[ \\t]*\\r?$")
+    private val hasSurfaceField = Regex("\\bmHasSurface=(true|false)\\b")
+    private val onScreenField = Regex("\\bisOnScreen=(true|false)\\b")
+    private val visibleField = Regex("\\bisVisible=(true|false)\\b")
 
     // AOSP WindowManager.LayoutParams debug labels. Unrecognized labels stay system windows.
     private val layoutLabels = mapOf(
@@ -102,14 +105,33 @@ object WindowDumpParser {
     internal fun hasWindowsHeader(text: String): Boolean =
         text.trimStart('\uFEFF', ' ', '\t', '\r', '\n').startsWith("WINDOW MANAGER WINDOWS")
 
+    /**
+     * Some WMS implementations append hundreds of KiB of diagnostic history after
+     * the inventory. Only two line patterns inspect that part of the input. Prove
+     * neither can occur in the suffix before running the same anchored expressions
+     * on the prefix. Ambiguous layouts keep the full parser and duplicate checks.
+     */
+    private fun inventoryPrefix(text: String): String {
+        if (text.length < 64 * 1024) return text
+        val topKey = "mTopFocusedDisplayId="
+        val top = text.indexOf(topKey)
+        if (top < 0) return text
+        val newline = text.indexOf('\n', top + topKey.length)
+        if (newline < 0 || text.length - newline < 32 * 1024) return text
+        if (text.indexOf(topKey, newline) >= 0 || text.indexOf("mGlobalConfiguration=", newline) >= 0)
+            return text
+        return text.substring(0, newline + 1)
+    }
+
     fun parse(windowsText: String, displaysText: String): ParsedWindowSnapshot {
         if (windowsText.length.toLong() + displaysText.length > MAX_CHARS) return invalid("dump_too_large")
         if (!hasWindowsHeader(windowsText) ||
             !displaysText.trimStart('\uFEFF', ' ', '\t', '\r', '\n').startsWith("WINDOW MANAGER DISPLAY CONTENTS"))
             return invalid("unknown_dump_header")
-        val ending = footer.findAll(windowsText).toList().singleOrNull()
+        val inventory = inventoryPrefix(windowsText)
+        val ending = footer.findAll(inventory).singleOrNull()
             ?: return invalid("windows_missing_or_duplicate_footer")
-        val beforeFooter = windowsText.substring(0, ending.range.first)
+        val beforeFooter = inventory.substring(0, ending.range.first)
         val auxiliary = auxiliaryWindows.findAll(beforeFooter).toList()
         if (auxiliary.size > 1) return invalid("duplicate_auxiliary_window_section")
         // WMS can repeat full WindowState dumps in its auxiliary hiding-alert list.
@@ -120,7 +142,7 @@ object WindowDumpParser {
         val blocks = header.findAll(windowSection).toList()
         if (blocks.isEmpty() || blocks.size > MAX_WINDOWS || blocks.size != broadHeader.findAll(beforeFooter).count())
             return invalid("unknown_window_headers")
-        val focusedDisplay = topDisplay.findAll(windowsText).toList().singleOrNull()
+        val focusedDisplay = topDisplay.findAll(inventory).singleOrNull()
             ?.groupValues?.get(1)?.toIntOrNull() ?: return invalid("missing_top_focused_display")
         val focusByDisplay = parseDisplays(displaysText) ?: return invalid("incomplete_display_focus")
         val focusedId = focusByDisplay[focusedDisplay] ?: return invalid("missing_focused_window")
@@ -132,9 +154,9 @@ object WindowDumpParser {
             if (!identities.add(id)) return invalid("duplicate_window_id")
             val end = blocks.getOrNull(index + 1)?.range?.first ?: windowSection.length
             val block = windowSection.substring(start.range.first, end)
-            val hasSurface = boolean(block, "mHasSurface") ?: return invalid("incomplete_window_visibility")
-            val onScreen = boolean(block, "isOnScreen") ?: return invalid("incomplete_window_visibility")
-            val isVisible = boolean(block, "isVisible") ?: return invalid("incomplete_window_visibility")
+            val hasSurface = boolean(block, hasSurfaceField) ?: return invalid("incomplete_window_visibility")
+            val onScreen = boolean(block, onScreenField) ?: return invalid("incomplete_window_visibility")
+            val isVisible = boolean(block, visibleField) ?: return invalid("incomplete_window_visibility")
             if (!hasSurface || !onScreen || !isVisible) continue
             val displayId = display.find(block)?.groupValues?.get(1)?.toIntOrNull()
                 ?: return invalid("missing_window_display")
@@ -194,10 +216,8 @@ object WindowDumpParser {
         return result
     }
 
-    private fun boolean(block: String, field: String): Boolean? {
-        val values = Regex("\\b${Regex.escape(field)}=(true|false)\\b").findAll(block).toList()
-        return values.singleOrNull()?.groupValues?.get(1)?.toBooleanStrictOrNull()
-    }
+    private fun boolean(block: String, field: Regex): Boolean? =
+        field.findAll(block).singleOrNull()?.groupValues?.get(1)?.toBooleanStrictOrNull()
 
     private fun invalid(reason: String) = ParsedWindowSnapshot(false, reason = reason)
 }

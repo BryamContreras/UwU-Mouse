@@ -5,12 +5,15 @@ enum class TouchCoordinatePolicy {
     STRICT,
     CONTINUOUS_CAMERA_9;
 
-    fun allowsPosition(id:Int,x:Float,y:Float,width:Int,height:Int,continuation:Boolean=false):Boolean {
-        if(!x.isFinite() || !y.isFinite()) return false
-        if(x>=0f && y>=0f && x<width && y<height) return true
-        return this==CONTINUOUS_CAMERA_9 && id==CAMERA_ID && continuation &&
+    private fun onDisplay(x:Float,y:Float,width:Int,height:Int):Boolean =
+        x>=0f && y>=0f && x<width && y<height
+
+    private fun withinCameraLimit(id:Int,x:Float,y:Float):Boolean =
+        this==CONTINUOUS_CAMERA_9 && id==CAMERA_ID &&
             x>=-LIMIT && x<=LIMIT && y>=-LIMIT && y<=LIMIT
-    }
+
+    fun allowsPosition(id:Int,x:Float,y:Float,width:Int,height:Int,continuation:Boolean=false):Boolean =
+        onDisplay(x,y,width,height) || (continuation && withinCameraLimit(id,x,y))
 
     /**
      * An outside camera must already belong to this gesture. New DOWN/POINTER_DOWN coordinates
@@ -24,13 +27,20 @@ enum class TouchCoordinatePolicy {
         val actionIndex=frame.action ushr 8
         val sameGesture=previous!=null && previous.downTime==frame.downTime
         val importedCancel=recoveryCancellation && frame.action==TouchComposer.CANCEL
-        return frame.ids.indices.all { index ->
+        // Only an off-screen camera needs a lookup in the previous gesture.
+        // Both bounded comparisons also reject NaN and either infinity.
+        for(index in frame.ids.indices) {
+            val x=frame.xs[index]
+            val y=frame.ys[index]
+            if(onDisplay(x,y,width,height)) continue
             val id=frame.ids[index]
+            if(!withinCameraLimit(id,x,y)) return false
+            if(importedCancel) continue
             val newPointer=action==TouchComposer.DOWN ||
                 (action==TouchComposer.POINTER_DOWN && index==actionIndex)
-            val continued=!newPointer && sameGesture && previous!!.ids.contains(id)
-            allowsPosition(id,frame.xs[index],frame.ys[index],width,height,continued || importedCancel)
+            if(newPointer || !sameGesture || !previous!!.ids.contains(id)) return false
         }
+        return true
     }
 
     companion object {

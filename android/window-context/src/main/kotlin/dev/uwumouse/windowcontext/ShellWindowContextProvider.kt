@@ -38,6 +38,14 @@ class ShellWindowContextProvider(
     private val dumper = BoundedWindowDumper()
     val activeDumpTransport: String get() = dumper.transport
     val activeDumpSelection: String get() = cached.selection
+
+    /**
+     * Completed synchronous Binder dumps, oldest first, on the elapsedRealtimeNanos clock.
+     * Each triple is start, end and command kind (1 visible, 2 displays, 3 windows).
+     * The pipe fallback submits asynchronously and does not expose a comparable interval.
+     */
+    fun dumpTimingSnapshot(): LongArray = dumper.timingSnapshot()
+
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "UwUWindowContext").apply { isDaemon = true }
     }
@@ -185,12 +193,38 @@ private class BoundedWindowDumper : AutoCloseable {
         Thread(task, "UwUWindowDumpIO").apply { isDaemon = true }
     }
     private val active = AtomicReference<Operation?>()
+    private val memoryReader = WindowDumpBuffer()
     private val closed = AtomicBoolean(false)
     @Volatile private var manager: IBinder? = null
     @Volatile private var useMemoryFile = true
+    private val timings = LongArray(TIMING_CAPACITY * TIMING_FIELDS)
+    private var nextTiming = 0
+    private var timingCount = 0
     val transport: String get() = if (useMemoryFile) "memfd" else "pipe"
 
     fun usePipe() { useMemoryFile = false }
+
+    @Synchronized
+    private fun recordTiming(start: Long, end: Long, kind: Long) {
+        val offset = nextTiming * TIMING_FIELDS
+        timings[offset] = start
+        timings[offset + 1] = end
+        timings[offset + 2] = kind
+        nextTiming = (nextTiming + 1) % TIMING_CAPACITY
+        timingCount = minOf(timingCount + 1, TIMING_CAPACITY)
+    }
+
+    @Synchronized
+    fun timingSnapshot(): LongArray {
+        val oldest = (nextTiming + TIMING_CAPACITY - timingCount) % TIMING_CAPACITY
+        val result = LongArray(timingCount * TIMING_FIELDS)
+        val firstCount = minOf(timingCount, TIMING_CAPACITY - oldest)
+        timings.copyInto(result, endIndex = (oldest + firstCount) * TIMING_FIELDS,
+            startIndex = oldest * TIMING_FIELDS)
+        timings.copyInto(result, destinationOffset = firstCount * TIMING_FIELDS,
+            endIndex = (timingCount - firstCount) * TIMING_FIELDS)
+        return result
+    }
 
     fun dump(arguments: Array<String>, deadlineNanos: Long, maxBytes: Int): Text? {
         if (closed.get() || maxBytes <= 0 || System.nanoTime() >= deadlineNanos || active.get() != null) return null
@@ -263,22 +297,24 @@ private class BoundedWindowDumper : AutoCloseable {
                     // closing the FD while Binder may be duplicating it for the remote writer.
                     createBoundedMemoryFile(maxBytes).use { memory ->
                         val descriptor = memory.fileDescriptor
+                        val kind = when (arguments.singleOrNull()) {
+                            "visible" -> 1L
+                            "displays" -> 2L
+                            "windows" -> 3L
+                            else -> 0L
+                        }
+                        val started = SystemClock.elapsedRealtimeNanos()
                         binder.dump(descriptor, arguments)
+                        if (kind != 0L) recordTiming(started, SystemClock.elapsedRealtimeNanos(), kind)
                         if (closed.get() || System.nanoTime() >= deadlineNanos) return@execute
                         // WMS writes through a Binder duplicate of the same open file description.
                         val length = Os.lseek(descriptor, 0L, OsConstants.SEEK_CUR)
                         if (length !in 1L..maxBytes.toLong()) return@execute
-                        val bytes = ByteArray(length.toInt())
-                        var read = 0
-                        while (read < bytes.size) {
-                            if (closed.get() || System.nanoTime() >= deadlineNanos) return@execute
-                            val count = Os.pread(descriptor, bytes, read, bytes.size - read, read.toLong())
-                            if (count <= 0) return@execute
-                            read += count
+                        val text = memoryReader.read(length.toInt()) { bytes, offset, size ->
+                            if (closed.get() || System.nanoTime() >= deadlineNanos) -1
+                            else Os.pread(descriptor, bytes, offset, size, offset.toLong())
                         }
-                        val decoder = Charsets.UTF_8.newDecoder()
-                            .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
-                        operation.result.offer(Text(decoder.decode(ByteBuffer.wrap(bytes)).toString(), bytes.size))
+                        operation.result.offer(Text(text, length.toInt()))
                     }
                 } catch (_: LinkageError) {
                     // If the runtime lacks memfd support, the next refresh uses the pipe.
@@ -329,5 +365,7 @@ private class BoundedWindowDumper : AutoCloseable {
         const val F_GET_SEALS = 1034
         const val FIXED_LENGTH_SEALS = 0x0007 // SEAL | SHRINK | GROW
         const val BINDER_DUMP_WRITE_BUFFER_BYTES = 8192L
+        const val TIMING_CAPACITY = 256
+        const val TIMING_FIELDS = 3
     }
 }

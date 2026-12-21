@@ -67,7 +67,7 @@ class ShellEvdevCapture(
             handle = nativeStart(devices.map { it.path }.toTypedArray(), fingerprints,
                 request.leaseDurationMs.toInt(), request.captureMouse, request.captureKeyboard, request.mouseRateHz)
             check(handle != 0L) { "Native capture did not create a session" }
-            val native = JSONObject(nativeStatus(handle))
+            val native = JSONObject(nativeStatus(handle, includeDevices = true))
             selected = decodeDevices(native.getJSONArray("devices"))
             status()
         } catch (failure: Throwable) {
@@ -104,7 +104,7 @@ class ShellEvdevCapture(
         val current = handle
         val configured = request
         if (current == 0L) return CaptureStatus(providerId, CaptureState.STOPPED, reason = lossReason) to null
-        val snapshot = JSONObject(nativeStatus(current))
+        val snapshot = JSONObject(nativeStatus(current, includeDevices = false))
         val running = snapshot.optBoolean("running", false)
         return CaptureStatus(
             providerId, if (running) CaptureState.RUNNING else CaptureState.LOST,
@@ -133,7 +133,8 @@ class ShellEvdevCapture(
             for (key in listOf("mouseRateHz", "requestedMouseRateHz")) putInt(key, native?.optInt(key) ?: 0)
             for (key in listOf("rawMouseSamples", "rawMotionSamples", "deliveredMotionSamples", "mouseBatches",
                 "coalescedMouseSamples", "barrierFlushes", "discardedMotionSamples", "pendingMotionSamples",
-                "maxMotionBatchSamples", "rawInputRecords", "nativeReadCalls", "mouseEdgeFrames", "keyFrames")) {
+                "maxMotionBatchSamples", "rawInputRecords", "nativeReadCalls", "mouseEdgeFrames", "keyFrames",
+                "maxMouseDispatchAgeNanos", "maxMouseDispatchDurationNanos")) {
                 putLong(key, native?.optLong(key) ?: 0L)
             }
         }
@@ -204,5 +205,5 @@ class ShellEvdevCapture(
     private external fun nativeConfigureMouseRate(captureId: Long, rateHz: Int): Boolean
     private external fun nativeRenew(captureId: Long): Boolean
     private external fun nativeStop(captureId: Long)
-    private external fun nativeStatus(captureId: Long): String
+    private external fun nativeStatus(captureId: Long, includeDevices: Boolean): String
 }

@@ -619,8 +619,7 @@ class NativeEditor(
         }
 
         private fun cameraSensitivity(name: String, read: (CameraSpec) -> Float, change: (CameraSpec, Float) -> CameraSpec) {
-            val maximum = CameraSensitivityScale.maximum(read(draft.value.camera))
-            slider(name, CameraSensitivityScale.MINIMUM, maximum,
+            slider(name, CameraSensitivityScale.minimum, CameraSensitivityScale.maximum,
                 { CameraSensitivityScale.position(read(draft.value.camera)) },
                 { String.format(Locale.ROOT, "%.2f", read(draft.value.camera)) }) { position ->
                 val profile = draft.value
@@ -899,7 +898,7 @@ class NativeEditor(
                 (choices.filter { it!=0 }+savedRate).distinct().sorted()+0).toIntArray()
             val heading=TextView(context).apply { textSize=12f; setTextColor(Color.WHITE); setPadding(0,dp(8),0,0) }
             body.addView(SettingHelp.heading(context,heading,"Frecuencia de captura",
-                "Tope de movimientos entregados: 100 Hz ≈ 10 ms; 125 ≈ 8 ms; 250 ≈ 4 ms; 500 ≈ 2 ms; 1000 ≈ 1 ms. Conserva las muestras; clics y teclas inmediatos. Libre no impone un límite de software ni acelera un mouse lento."))
+                "Limita la frecuencia de los lotes de movimiento que recibe el motor. El motor puede agrupar varios lotes en un solo movimiento táctil. Libre entrega los lotes tan pronto como estén disponibles."))
             val frequency=StepperSeekBar(context,"Frecuencia de captura del mouse",0,rates.lastIndex,
                 rates.indexOf(draft.value.camera.updateRateHz).coerceAtLeast(0),onValueChanged={ index ->
                     if(scroller.visibility==View.VISIBLE && selected==EditorDraft.Control.CAMERA) {
@@ -1342,8 +1341,8 @@ class NativeEditor(
             val explanation=when(name) {
                 "Radio" -> "Recorrido del joystick desde su centro. Un radio mayor desplaza más el control al mantener una dirección."
                 "Ancho","Alto" -> "Tamaño del área de la cámara por región. El movimiento se mantiene dentro de sus bordes."
-                "Sensibilidad X" -> "Distancia horizontal que gira la cámara por cada movimiento del mouse."
-                "Sensibilidad Y" -> "Distancia vertical que gira la cámara por cada movimiento del mouse."
+                "Sensibilidad X" -> "Cuánto gira la cámara en horizontal por cada movimiento del mouse. Los botones − y + ajustan 0,01."
+                "Sensibilidad Y" -> "Cuánto gira la cámara en vertical por cada movimiento del mouse. Los botones − y + ajustan 0,01."
                 "Desplazamiento Y" -> "Positivo hacia arriba, negativo hacia abajo y 0 sin desplazamiento. La intensidad máxima recorre el 20 % del alto del área del juego por segundo."
                 else -> "Margen de este borde en el área del juego. Los controles usan el espacio que queda dentro."
             }

@@ -7,12 +7,16 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 
 /** Bounded pipe transport for the injection worker; has no capture or window-context access. */
 class WorkerConnection(private val process:java.lang.Process,val generation:Long,val displayId:Int) {
     private val input=DataInputStream(BufferedInputStream(process.inputStream))
     private val output=DataOutputStream(BufferedOutputStream(process.outputStream))
+    // The supervisor serializes commands for this worker. Assemble each touch in one write.
+    private val touchCommand=ByteBuffer.allocate(MAX_TOUCH_COMMAND_BYTES)
+    val lastTouchTiming=TouchTiming()
     private val timer=Object()
     private val deadline=WorkerDeadline()
     private var closed=false
@@ -42,10 +46,11 @@ class WorkerConnection(private val process:java.lang.Process,val generation:Long
         else if(deadline.arm(SystemClock.uptimeMillis(),delay)) timer.notifyAll()
     } }
     fun send(session:Long,frame:TouchFrame,width:Int,height:Int,mode:Int,fault:Int,
-             afterWriteBeforeAck:(()->Unit)?=null):Boolean {
+             afterWriteBeforeAck:(()->Unit)?=null):WorkerTouchReply {
         setDeadline(if(mode==2)3000 else 1500)
         try {
-            return exchangeTouch(input,output,generation,session,frame,width,height,mode,fault,afterWriteBeforeAck)
+            return exchangeTouch(input,output,generation,session,frame,width,height,mode,fault,
+                touchCommand,lastTouchTiming,afterWriteBeforeAck)
         } finally { setDeadline(0) }
     }
     fun sendKey(session:Long,action:Int,downTime:Long,eventTime:Long,keyCode:Int,
@@ -86,26 +91,52 @@ class WorkerConnection(private val process:java.lang.Process,val generation:Long
         if(terminated) close()
         return terminated
     }
+    // Filled only after decoding a complete ACK, under the supervisor's command serialization.
+    class TouchTiming {
+        var frameworkStartNanos=0L
+            private set
+        var frameworkEndNanos=0L
+            private set
+
+        internal fun update(start:Long,end:Long) {
+            frameworkStartNanos=start
+            frameworkEndNanos=end
+        }
+    }
+
     internal companion object {
+        private const val MAX_TOUCH_COMMAND_BYTES=60+10*12
+        private const val TOUCH_REPLY_BYTES=Int.SIZE_BYTES+4*Long.SIZE_BYTES+Byte.SIZE_BYTES
+
         /** Pure wire exchange, shared by normal injection and compact reset transport. */
         internal fun exchangeTouch(input:DataInputStream,output:DataOutputStream,generation:Long,
             session:Long,frame:TouchFrame,width:Int,height:Int,mode:Int,fault:Int,
-            afterWriteBeforeAck:(()->Unit)?=null):Boolean {
-            output.writeInt(InjectionWorkerMain.MAGIC);output.writeLong(generation);output.writeLong(session)
-            output.writeInt(mode);output.writeInt(fault);output.writeInt(frame.action)
-            output.writeLong(frame.downTime);output.writeLong(frame.eventTime)
-            output.writeInt(width);output.writeInt(height);output.writeInt(frame.ids.size)
+            command:ByteBuffer=ByteBuffer.allocate(MAX_TOUCH_COMMAND_BYTES),
+            timing:TouchTiming?=null,
+            afterWriteBeforeAck:(()->Unit)?=null):WorkerTouchReply {
+            command.clear()
+            command.putInt(InjectionWorkerMain.MAGIC).putLong(generation).putLong(session)
+                .putInt(mode).putInt(fault).putInt(frame.action).putLong(frame.downTime).putLong(frame.eventTime)
+                .putInt(width).putInt(height).putInt(frame.ids.size)
             for(index in frame.ids.indices) {
-                output.writeInt(frame.ids[index]);output.writeFloat(frame.xs[index]);output.writeFloat(frame.ys[index])
+                command.putInt(frame.ids[index]).putFloat(frame.xs[index]).putFloat(frame.ys[index])
             }
+            output.write(command.array(),0,command.position())
             output.flush()
             // Only admission work for the next edge may overlap this worker's ACK.
             // This exchange never writes another event before reading the current reply.
             afterWriteBeforeAck?.invoke()
-            check(input.readInt()==InjectionWorkerMain.MAGIC && input.readLong()==generation && input.readLong()==session)
-            val accepted=input.readBoolean()
-            input.readLong()
-            return accepted
+            // No subsequent command can use this scratch before the ACK is complete.
+            // readFully tolerates fragmented reads and never consumes the next reply.
+            input.readFully(command.array(),0,TOUCH_REPLY_BYTES)
+            command.clear()
+            command.limit(TOUCH_REPLY_BYTES)
+            check(command.int==InjectionWorkerMain.MAGIC && command.long==generation && command.long==session)
+            val reply=WorkerTouchReply.decode(command.get().toInt() and 255)
+            val frameworkStart=command.long
+            val frameworkEnd=command.long
+            timing?.update(frameworkStart,frameworkEnd)
+            return reply
         }
         internal fun awaitTerminationAfterClose(process:java.lang.Process,timeoutMillis:Long):Boolean = try {
             if(process.waitFor(timeoutMillis,TimeUnit.MILLISECONDS)) !process.isAlive else {

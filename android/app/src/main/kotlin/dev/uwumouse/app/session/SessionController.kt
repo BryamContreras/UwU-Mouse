@@ -32,7 +32,8 @@ object SessionController {
     @Volatile private var originalContinuousCamera=false
     @Volatile private var cameraContactAdmitted=false
     private val main = Handler(Looper.getMainLooper())
-    private val thread = HandlerThread("UwUMouseEngine").apply { start() }
+    // The game owns the foreground window while this thread delivers its live input.
+    private val thread = HandlerThread("UwUMouseEngine", android.os.Process.THREAD_PRIORITY_FOREGROUND).apply { start() }
     private val worker = Handler(thread.looper)
     @Volatile private var backendSessionId=0L
     private var previousBackendSessionId=0L
@@ -139,9 +140,11 @@ object SessionController {
     private val ipcTime = RollingLatencySamples(2048)
     private val cameraDeliveryWait = RollingLatencySamples(2048)
     private val cameraSourceAge = RollingLatencySamples(2048)
-    @Volatile private var expiredCameraSamples = 0L
-    @Volatile private var invalidCameraTimeSamples = 0L
-    @Volatile private var maxCameraSourceAgeNanos = 0L
+    // These counters and the timestamp of the worst sample are read together under metricsLock.
+    private var expiredCameraSamples = 0L
+    private var invalidCameraTimeSamples = 0L
+    private var maxCameraSourceAgeNanos = 0L
+    private var maxCameraSourceAgeSampleTimeNanos = 0L
     private var cameraSampleDiscontinuity = false // Engine worker only.
     @Volatile private var testRunning = false
     @Volatile private var generation = 0L
@@ -149,6 +152,7 @@ object SessionController {
     @Volatile private var lastMotorError:String?=null
     @Volatile private var firstRejectedInput:Map<String,Any?>?=null
     @Volatile private var metricsSessionId=0L
+    @Volatile private var steadyCameraSpacingMillis=0L
     private var inputDrainPacer:CameraMotionPacer?=null
     private var inputDrainMoveComposer:TouchComposer?=null
     private var inputDrainGeneration=0L
@@ -307,7 +311,10 @@ object SessionController {
             if(age==CameraSampleAgePolicy.INVALID_AGE) invalidCameraTimeSamples++
             else {
                 cameraSourceAge.record(age)
-                maxCameraSourceAgeNanos=maxOf(maxCameraSourceAgeNanos,age)
+                if(age>maxCameraSourceAgeNanos) {
+                    maxCameraSourceAgeNanos=age
+                    maxCameraSourceAgeSampleTimeNanos=sampleTimeNanos
+                }
                 if(!CameraSampleAgePolicy.admitsAge(age)) expiredCameraSamples++
             }
         }
@@ -719,7 +726,8 @@ object SessionController {
             synchronized(metricsLock) {
                 queueWait.clear();ipcTime.clear();cameraDeliveryWait.clear();cameraResetIpcTime.clear();cameraSourceAge.clear()
                 touchTransitionIpcTime.clear()
-                expiredCameraSamples=0L;invalidCameraTimeSamples=0L;maxCameraSourceAgeNanos=0L;metricsSessionId=sid
+                expiredCameraSamples=0L;invalidCameraTimeSamples=0L;maxCameraSourceAgeNanos=0L
+                maxCameraSourceAgeSampleTimeNanos=0L;metricsSessionId=sid
             }
             cameraSampleDiscontinuity=false
             cameraResetBatches=0L;cameraResetFailures=0L;cameraResetUnknownProgress=0L
@@ -748,6 +756,10 @@ object SessionController {
                     runtimeProfile?.bindings?.uwuCameraPolicy!=null)
             else queue.disableCameraMerge()
             queue.configureMotionBatchCoalescing(runtimeProfile?.bindings?.uwuCameraPolicy!=null)
+            queue.configureSteadyMotionSpacing(steadyCameraSpacingMillis.takeIf {
+                runtimeProfile?.bindings?.uwuCameraPolicy!=null &&
+                    backendState.getBoolean("nativeCaptureRateSupported",false)
+            } ?: 0L)
             if (run != generation) { releaseOnWorker(); return false }
             composer = TouchComposer(SystemClock::uptimeMillis, { frame ->
                 if (run != generation || stopping || !(active || (testRunning && probeStarted))) false else {
@@ -1140,6 +1152,11 @@ object SessionController {
         return ProfileInputPolicy.consumesButton(profile,code,cursorMode,pointerTransitionPending)
     }
     fun isTransitioning()=armed || starting || stopping || testRunning
+    @Synchronized internal fun configureSteadyCameraSpacing(millis:Long) {
+        require(millis in 0L..8L)
+        check(!active && !isTransitioning() && contacts==0 && !releaseUnverified)
+        steadyCameraSpacingMillis=millis
+    }
     fun pauseThen(reason:String,onCancelled:()->Unit={},onReady:(Boolean)->Unit) {
         pause(reason)
         val run=generation
@@ -1721,9 +1738,10 @@ object SessionController {
         worker.post(await)
     }
     /** Replay the user's bindings against our own receiver; never edits or recalibrates the saved game. */
-    @Synchronized fun testMappedLab(context:Context,automated:Boolean=false,holdContinuous:Boolean=false,precision:Boolean=false) {
+    @Synchronized fun testMappedLab(context:Context,automated:Boolean=false,holdContinuous:Boolean=false,
+                                   precision:Boolean=false,mirrorCamera:Boolean=false) {
         if(Looper.myLooper()!=Looper.getMainLooper()) {
-            main.post { runCatching { testMappedLab(context,automated,holdContinuous,precision) }.onFailure { pause(it.message ?: "No inició el perfil de prueba") } }
+            main.post { runCatching { testMappedLab(context,automated,holdContinuous,precision,mirrorCamera) }.onFailure { pause(it.message ?: "No inició el perfil de prueba") } }
             return
         }
         check(environment.available)
@@ -1746,7 +1764,15 @@ object SessionController {
         val probe=ProfileCompiler.prepare(mirrored,size.x,size.y,display.rotation)
         // Existing recovery scripts probe the exterior-coordinate capability directly;
         // this laboratory override is never offered as a game-camera setting.
-        armProfile(if(holdContinuous) probe.copy(bindings=probe.bindings.copy(uwuCameraPolicy=null)) else probe)
+        val labProbe=when {
+            holdContinuous -> probe.copy(bindings=probe.bindings.copy(uwuCameraPolicy=null))
+            // Mirroring changes the package to InputLab. Restore only the selected
+            // camera math, never the original package, UID, or window bounds.
+            mirrorCamera && CameraSpec.isFreeFirePackage(saved.packageName) -> probe.copy(
+                bindings=probe.bindings.copy(uwuCameraPolicy=probe.bindings.uwuCameraPolicy?.copy(freeFire=true)))
+            else -> probe
+        }
+        armProfile(labProbe)
         activeProfileId=null
         if(!automated && !holdContinuous) return
         val run=generation;val deadline=SystemClock.uptimeMillis()+5000
@@ -1907,6 +1933,12 @@ object SessionController {
     fun status(context: Context): Map<String, Any?> =
         status(context,runCatching { environment.injector?.status() }.getOrNull())
 
+    private fun touchFailureFrame(frame:Bundle?): Map<String,Any?>? = frame?.let {
+        mapOf("action" to it.getInt("action"), "downTime" to it.getLong("downTime"),
+            "eventTime" to it.getLong("eventTime"), "ids" to it.getIntArray("ids")?.toList(),
+            "xs" to it.getFloatArray("xs")?.toList(), "ys" to it.getFloatArray("ys")?.toList())
+    }
+
     /** The UI supplies an off-main backend read; local window/presentation diagnostics stay on main. */
     fun status(context: Context,backendSnapshot:Bundle?): Map<String, Any?> {
         val backend=backendSnapshot
@@ -1916,7 +1948,14 @@ object SessionController {
         }.getOrNull()
         fun percentiles(values: RollingLatencySamples): List<Double> =
             RollingLatencySamples.percentilesMillis(synchronized(metricsLock) { values.snapshot() })
-        val queueMetrics = queue.metrics()
+        val cameraFreshness = synchronized(metricsLock) {
+            val sampleTime = maxCameraSourceAgeSampleTimeNanos.takeIf { it > 0L }
+            cameraSourceAge.snapshot() to mapOf(
+                "maxSampleAgeMs" to maxCameraSourceAgeNanos/1e6,
+                "maxSampleTimeNanos" to sampleTime,
+                "maxSampleAdmissionTimeNanos" to sampleTime?.plus(maxCameraSourceAgeNanos),
+                "expiredSamples" to expiredCameraSamples, "invalidTimeSamples" to invalidCameraTimeSamples)
+        }
         val queueDiagnostic = queue.diagnostics()
         val captureDiagnostics = environment.diagnostics()
         return mapOf("protocol" to 1, "state" to state, "active" to active,
@@ -1971,9 +2010,10 @@ object SessionController {
             "keyReleaseUnverified" to (backend?.getBoolean("keyReleaseUnverified")==true),
             "contacts" to contacts, "keys" to inputKeys,
             "mouse" to inputMouse, "relativeSamples" to relativeSamples, "wheelSteps" to wheelSteps.toDouble(),
-            "injected" to injected, "probe" to syntheticProbe, "maxQueueDepth" to queueMetrics.first,
+            "injected" to injected, "probe" to syntheticProbe, "maxQueueDepth" to queueDiagnostic.maxDepth,
             "labTouchTransitions" to labTouchTransitions,
             "cameraRestarts" to engine?.cameraRestarts, "aimOwner" to engine?.aimOwner,
+            "cameraTurnCheckpoints" to (composer?.cameraTurnCheckpoints ?: 0L),
             "cameraIdleRetirements" to engine?.idleCameraRetirements,
             "cameraIdleCheckPending" to (cameraIdleWakeup!=null),
             "cameraIdleQuietThresholdMs" to cameraIdlePolicy.quietThresholdNanos/1e6,
@@ -2027,24 +2067,51 @@ object SessionController {
             "cameraSuspendedByHold" to pointerTransition.temporaryCursorHeld,
             "activePauseHistory" to activePauseHistory,
             "firstRejectedInput" to firstRejectedInput,
+            "firstBackendTouchFailure" to backend?.getBundle("firstTouchFailure")?.let {
+                mapOf("sessionId" to it.getLong("sessionId"), "workerGeneration" to it.getLong("workerGeneration"),
+                    "targetUid" to it.getInt("targetUid"), "displayId" to it.getInt("displayId"),
+                    "stage" to it.getString("stage"), "reason" to it.getString("reason"),
+                    "observedUptimeMs" to it.getLong("observedUptimeMs"),
+                    "attempted" to touchFailureFrame(it.getBundle("attempted")),
+                    "lastConfirmed" to touchFailureFrame(it.getBundle("lastConfirmed")))
+            },
             "metricsSessionId" to metricsSessionId,"queueDiagnostics" to mapOf(
                 "currentDepth" to queueDiagnostic.currentDepth,"maxDepth" to queueDiagnostic.maxDepth,
                 "mergedMoves" to queueDiagnostic.mergedMoves,"relativeMergedMoves" to queueDiagnostic.relativeMergedMoves,
                 "cursorMergedMoves" to queueDiagnostic.cursorMergedMoves,
                 "coalescedMotionEntries" to queueDiagnostic.coalescedMotionEntries),
+            "steadyCameraDrain" to queue.steadyMotionDiagnostics(),
             "cameraMotionFreshness" to mapOf("budgetMs" to CameraSampleAgePolicy.MAX_AGE_NANOS/1e6,
-                "clock" to "CLOCK_MONOTONIC","sampleAgeMs" to percentiles(cameraSourceAge),
-                "maxSampleAgeMs" to maxCameraSourceAgeNanos/1e6,"expiredSamples" to expiredCameraSamples,
-                "invalidTimeSamples" to invalidCameraTimeSamples,
-                "scope" to "Last 2048 physical UwU camera sample ages at worker admission, including expired samples; excludes injection and presentation"),
+                "clock" to "CLOCK_MONOTONIC","sampleAgeMs" to RollingLatencySamples.percentilesMillis(cameraFreshness.first),
+                "scope" to "Last 2048 physical UwU camera sample ages at worker admission, including expired samples; excludes injection and presentation") +
+                cameraFreshness.second,
             "backendTimingSessionId" to backend?.getLong("timingSessionId"),
             "backendWindowDumpTransport" to backend?.getString("windowDumpTransport"),
             "backendWindowDumpSelection" to backend?.getString("windowDumpSelection"),
             "backendFocusMs" to backend?.getDoubleArray("focusMs")?.toList(),
             "backendPipeMs" to backend?.getDoubleArray("pipeMs")?.toList(),
             "backendFocusCount" to backend?.getLong("focusTimingCount"),"backendPipeCount" to backend?.getLong("pipeTimingCount"),
+            "backendWindowDumpTiming" to backend?.getLongArray("windowDumpTiming")?.toList(),
+            "backendMaintenanceFocusTiming" to backend?.getLongArray("maintenanceFocusTiming")?.toList(),
+            "backendDownTiming" to backend?.getBundle("downTiming")?.let { value ->
+                val columns = value.getStringArray("columns").orEmpty().toList()
+                mapOf("sampleCount" to value.getLong("sampleCount"), "columns" to columns,
+                    "first" to value.getLongArray("first")?.toList().orEmpty(),
+                    "worst" to value.getLongArray("worst")?.toList().orEmpty(),
+                    "recent" to if(columns.isEmpty()) emptyList() else
+                        value.getLongArray("recent")?.toList().orEmpty().chunked(columns.size))
+            },
+            "backendMoveTiming" to backend?.getBundle("moveTiming")?.let { value ->
+                val columns = value.getStringArray("columns").orEmpty().toList()
+                mapOf("sampleCount" to value.getLong("sampleCount"), "slowCount" to value.getLong("slowCount"),
+                    "slowThresholdMs" to value.getDouble("slowThresholdMs"), "columns" to columns,
+                    "first" to value.getLongArray("first")?.toList().orEmpty(),
+                    "worst" to value.getLongArray("worst")?.toList().orEmpty(),
+                    "recentSlow" to if(columns.isEmpty()) emptyList() else
+                        value.getLongArray("recentSlow")?.toList().orEmpty().chunked(columns.size))
+            },
             "fireHoldStarts" to engine?.fireHoldStarts, "fireHoldEnds" to engine?.fireHoldEnds, "fireBoundaryClamps" to engine?.fireBoundaryClamps,
             "heldFireCameraClamps" to engine?.heldFireCameraClamps,
-            "mergedMoves" to queueMetrics.second, "queueMs" to percentiles(queueWait), "ipcMs" to percentiles(ipcTime)) + captureDiagnostics.fields + events.diagnostics()
+            "mergedMoves" to queueDiagnostic.mergedMoves, "queueMs" to percentiles(queueWait), "ipcMs" to percentiles(ipcTime)) + captureDiagnostics.fields + events.diagnostics()
     }
 }

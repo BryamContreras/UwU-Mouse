@@ -21,11 +21,12 @@ ACK = "injectionAck_syntheticComposition"
 TRANSITION_SUBMIT = "touchTransitionSubmit_syntheticComposition"
 TRANSITION_ACK = "touchTransitionAck_syntheticComposition"
 RPC_SUBMITS = {SUBMIT, TRANSITION_SUBMIT}
-RPC_COUNTERS = ("touchTransitionBatches", "touchTransitionFailures", "touchTransitionUnknownProgress",
+RPC_COUNTERS = ("cameraTurnCheckpoints", "touchTransitionBatches", "touchTransitionFailures", "touchTransitionUnknownProgress",
                 "backendTouchTransitionBatches", "backendTouchTransitionFrames",
                 "backendTouchTransitionFocusQueries", "backendTouchTransitionFocusReuses")
 RUNTIME_FIELDS = RPC_COUNTERS + ("touchTransitionBatchSupported", "touchTransitionIpcMs",
-                               "backendTouchTransitionLastDurationMs", "sessionIdleBudgetMs", "sessionIdleRemainingMs")
+                               "backendTouchTransitionLastDurationMs", "sessionIdleBudgetMs", "sessionIdleRemainingMs",
+                               "firstBackendTouchFailure")
 TRANSPORT_COUNTERS = ("batches", "samples", "cameraDirectBatches", "cameraMainBatches", "cameraStaleBatches",
                       "gameplayDirectMouseFrames", "gameplayDirectKeyFrames", "gameplayStaleFrames",
                       "gameplayOverflowFrames", "mainDrains", "mainDrainedCallbacks")

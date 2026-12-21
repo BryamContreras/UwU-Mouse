@@ -9,11 +9,13 @@ import android.view.MotionEvent
 import android.view.KeyEvent
 import dev.uwumouse.app.engine.TouchCoordinatePolicy
 import java.io.*
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Only this process calls InputManager. Inherited pipes have no public listening endpoint. */
 object InjectionWorkerMain {
-    const val MAGIC = 0x4d4d5732
+    // Touch ACKs include worker-side timestamps. Reject older wire layouts at startup.
+    const val MAGIC = 0x4d4d5734
     @JvmStatic fun main(args: Array<String>) {
         check(Process.myUid() == 2000 || Process.myUid() == 0)
         require(args.size in 2..4)
@@ -35,8 +37,10 @@ object InjectionWorkerMain {
         val setDisplay = InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
         val input = DataInputStream(BufferedInputStream(FileInputStream(FileDescriptor.`in`)))
         val output = DataOutputStream(BufferedOutputStream(FileOutputStream(FileDescriptor.out)))
+        val touchAck = ByteBuffer.allocate(Int.SIZE_BYTES + 4 * Long.SIZE_BYTES + Byte.SIZE_BYTES)
         val props = Array(10) { MotionEvent.PointerProperties().apply { toolType = MotionEvent.TOOL_TYPE_FINGER } }
         val coords = Array(10) { MotionEvent.PointerCoords().apply { pressure = 1f; size = 1f } }
+        val touchBuffers=WorkerTouchBuffers()
         var active: dev.uwumouse.app.engine.TouchFrame? = null
         var admitted: dev.uwumouse.app.engine.TouchFrame? = null
         var admittedSession=0L
@@ -87,7 +91,8 @@ object InjectionWorkerMain {
                 val down=input.readLong(); val time=input.readLong()
                 val width=input.readInt(); val height=input.readInt(); val count=input.readInt()
                 require(session > 0 && width in 100..8192 && height in 100..8192 && count in 1..10)
-                val ids=IntArray(count); val xs=FloatArray(count); val ys=FloatArray(count)
+                val buffer=touchBuffers.next(count,active,admitted)
+                val ids=buffer.ids; val xs=buffer.xs; val ys=buffer.ys
                 var bits=0
                 for(i in 0 until count) {
                     ids[i]=input.readInt(); xs[i]=input.readFloat(); ys[i]=input.readFloat()
@@ -103,10 +108,19 @@ object InjectionWorkerMain {
                 active=frame
                 val before=SystemClock.uptimeMillis()
                 if(fault==1) { Log.w("UwuInjectWorker","test_crash_before sid=$session action=$action ids=${ids.joinToString()} uptime=$before"); Process.killProcess(Process.myPid()) }
-                val accepted=try { if(fault==3) false else send(frame,mode) } catch(e:Exception) {
+                val frameworkStart=SystemClock.elapsedRealtimeNanos()
+                val reply=try {
+                    when {
+                        fault==3 -> WorkerTouchReply.DIAGNOSTIC_REJECTED
+                        send(frame,mode) -> WorkerTouchReply.ACCEPTED
+                        else -> WorkerTouchReply.ANDROID_REJECTED
+                    }
+                } catch(e:Exception) {
                     Log.w("UwuInjectWorker","injection_exception worker=$generation sid=$session action=$action type=${e.javaClass.simpleName}")
-                    false
+                    WorkerTouchReply.ANDROID_EXCEPTION
                 }
+                val frameworkEnd=SystemClock.elapsedRealtimeNanos()
+                val accepted=reply==WorkerTouchReply.ACCEPTED
                 if(accepted) active=when(action and 255) {
                     1,3 -> null
                     2 -> frame
@@ -114,9 +128,18 @@ object InjectionWorkerMain {
                     else -> frame.copy(action=2)
                 }
                 if(accepted) { admitted=active; admittedSession=if(active==null) 0L else session }
-                if(action and 255 != 2 || !accepted) Log.i("UwuInjectWorker","pid=${Process.myPid()} worker=$generation sid=$session action=$action ids=${ids.joinToString()} down=$down event=$time target=$targetUid display=$displayId source=4098 device=0 effectiveDevice=-1 start=$before end=${SystemClock.uptimeMillis()} admitted=$accepted mode=$mode")
-                if(fault==2) { Log.w("UwuInjectWorker","test_crash_after sid=$session action=$action admitted=$accepted uptime=${SystemClock.uptimeMillis()}"); Process.killProcess(Process.myPid()) }
-                output.writeInt(MAGIC); output.writeLong(generation); output.writeLong(session); output.writeBoolean(accepted); output.writeLong(SystemClock.uptimeMillis()); output.flush()
+                val logTouch=action and 255 != 2 || !accepted
+                val completed=if(logTouch) SystemClock.uptimeMillis() else 0L
+                reply.complete(fault, trace={
+                    if(logTouch) Log.i("UwuInjectWorker","pid=${Process.myPid()} worker=$generation sid=$session action=$action ids=${ids.joinToString()} down=$down event=$time target=$targetUid display=$displayId source=4098 device=0 effectiveDevice=-1 start=$before end=$completed admitted=$accepted mode=$mode")
+                    if(fault==2) { Log.w("UwuInjectWorker","test_crash_after sid=$session action=$action admitted=$accepted uptime=${SystemClock.uptimeMillis()}"); Process.killProcess(Process.myPid()) }
+                }, reply={
+                    touchAck.clear()
+                    touchAck.putInt(MAGIC).putLong(generation).putLong(session).put(reply.code.toByte())
+                        .putLong(frameworkStart).putLong(frameworkEnd)
+                    output.write(touchAck.array())
+                    output.flush()
+                })
             }
         } catch(e:Exception) { Log.w("UwuInjectWorker","pipe failure worker=$generation",e) }
         // EOF means guardian vanished. This surviving privileged process can still close its stream.

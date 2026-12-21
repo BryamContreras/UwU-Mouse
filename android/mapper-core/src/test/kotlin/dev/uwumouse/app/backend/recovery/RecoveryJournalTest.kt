@@ -19,6 +19,27 @@ class RecoveryJournalTest {
         assertTrue(journal.acknowledged(1, frame, true))
     }
 
+    @Test fun sharingJournalOwnedMoveStorageDoesNotAliasExternalFrames() {
+        val journal=started()
+        admit(journal,frame(TouchComposer.DOWN,9))
+        val move=frame(TouchComposer.MOVE,9,time=101)
+        admit(journal,move)
+        move.xs[0]=900f
+
+        val reported=journal.snapshot()
+        reported.lastConfirmed!!.xs[0]=800f
+        assertEquals(19f,reported.activeFrame!!.xs[0],0f)
+        reported.activeFrame.xs[0]=700f
+        assertTrue(journal.fail(1))
+        val cancel=journal.cancellationFrame(102)!!
+        assertEquals(19f,cancel.xs[0],0f)
+        cancel.xs[0]=600f
+        assertEquals(19f,journal.cancellationFrame(103)!!.xs[0],0f)
+
+        assertSame(journal.geometryFor(1),journal.geometryFor(1))
+        assertNull(journal.geometryFor(2))
+    }
+
     @Test fun deathBeforeDownReplyKeepsOriginalGestureAndMetadata() {
         val journal = started()
         assertTrue(journal.prepare(1, frame(TouchComposer.DOWN, 4)))

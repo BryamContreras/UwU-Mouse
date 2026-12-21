@@ -266,10 +266,11 @@ Android, por lo que no garantiza todos los idiomas o firmwares.
 ## Frecuencia de captura, muestras y entrega del motor
 
 `camera.updateRateHz` conserva su campo y formato de perfil, pero ahora configura
-`CaptureRequest.mouseRateHz` en el lector nativo. El control ofrece 100, 500,
-1000 Hz y Libre (`0`); los valores históricos 60/90/120/144/240 siguen siendo
-válidos y se conservan hasta una edición explícita. No se cambia el intervalo USB
-o Bluetooth ni se deja de leer el kernel.
+`CaptureRequest.mouseRateHz` en el lector nativo. El control ofrece 100, 125, 250,
+500 y 1000 Hz, además de Libre (`0`). El valor limita la cadencia de lotes que
+llegan al motor. Cada lote conserva las muestras originales y el compositor puede
+agrupar varios lotes en un MOVE. Las frecuencias de perfil anteriores 60, 90, 120,
+144 y 240 Hz siguen siendo válidas hasta una edición explícita.
 
 El C++ reúne el movimiento en un lote global, antes de JNI/Binder, con hasta 256
 muestras que conservan identidad, deltas y timestamp monotónico originales. Un
@@ -289,6 +290,27 @@ disparo. `TouchComposer.beginMoveBatch/endMoveBatch` aplaza únicamente MOVE
 redundantes durante un drenaje y puede abarcar varias entradas escalares o de
 lotes. Se vacía al terminar el drenaje y antes de teclas, botones y cambios de
 modo; BEGIN/END/handoff también vacían antes de cambiar contactos.
+
+En la cámara física de Free Fire, una inversión pronunciada dentro del drenaje
+puede conservar el punto de giro con un MOVE adicional antes de incorporar la
+muestra de retorno. El límite es un punto adicional por drenaje. El motor conserva
+los contactos y el orden de sus bordes, e incrementa `cameraTurnCheckpoints` al
+confirmar la entrega del punto de giro.
+
+El punto de giro debe quedar al menos a 2 píxeles del último envío. Si la
+dirección cambia al menos 120 grados, el compositor acumula los pasos de vuelta
+consecutivos hasta que juntos recorran 0,25 píxeles. Así conserva el extremo
+original incluso cuando cada paso de vuelta es menor que ese umbral. Una
+oscilación aislada no basta para publicar un MOVE extra. Si cambia de nuevo la
+dirección de la cámara o se vacía el lote, el extremo pendiente deja de ser
+candidato. Mover el joystick dentro del mismo lote conserva el extremo de la
+cámara y el último desplazamiento del joystick.
+
+Para medir esta política en el receptor independiente, `labMapped` acepta
+`--extra mirrorCamera:b:true` con un perfil guardado de Free Fire seleccionado.
+El diagnóstico usa la curva continua del perfil y conserva el destino, la
+ventana y el UID de InputLab. La opción está desactivada por defecto. El ensayo
+de contacto mantenido con `hold` conserva su comportamiento anterior.
 
 `discardMoveBatch` revierte sólo posiciones pendientes que no entraron al sink.
 Una posición intentada con ACK ambiguo conserva sus coordenadas nuevas como
@@ -323,7 +345,9 @@ aplicación, con ajustes para conservar fracciones y reducir la dependencia de l
 agrupación de entradas.
 Desde 0.3.6 integra la curva horizontal de forma reversible, en lugar de aplicar
 una aproximación de Euler independiente a cada muestra.
-Los perfiles nuevos usan sensibilidad X/Y de **0,70** y captura a **250 Hz**.
+Los perfiles nuevos usan sensibilidad X/Y de **0,70** y captura a **250 Hz**. El
+editor conserva el rango completo de **0,01 a 20,00** en ambos ejes y permite
+afinarlo en pasos de **0,01**.
 Los tags antiguos `bounded` y `continuous` siguen siendo legibles en documentos,
 pero el compilador siempre prepara `smooth`; editar y guardar lo persiste, y
 Cancelar conserva el documento original. El schema 9 admite el booleano
@@ -334,12 +358,18 @@ La política depende del paquete del juego:
 
 - En juegos ordinarios, el área predeterminada es el área calibrada con un margen
   de 50 píxeles. `customRegion=true` usa el rectángulo de cámara configurado. El
-  contacto arranca desde el ancla configurada, sin variación aleatoria. La
-  primera muestra inicia el contacto; su delta no mueve la cámara. Salir del área
-  retira el dedo y descarta la muestra que cruza el borde; el reinicio espera al
-  menos 15 ms. La renovación por quietud utiliza 700 ms sin movimiento, con
-  comprobaciones cada 350 ms. Esta política conserva los descartes por borde y
-  durante la espera de reinicio.
+  contacto arranca desde el ancla configurada. Se integra la primera muestra
+  física después de confirmar el DOWN, siempre que su destino esté dentro del
+  área. Una muestra inicial que saldría del área deja el dedo en el ancla para
+  evitar una pulsación accidental. El primer paso sintético solo crea el contacto.
+  Salir del área durante el gesto retira el dedo en el punto propuesto y el
+  reinicio espera al menos 15 ms. El temporizador solo inicia el nuevo contacto.
+  Durante esa espera se acumulan los desplazamientos físicos consecutivos en la
+  misma dirección. Se incluyen una sola vez en el siguiente movimiento físico
+  compatible si la última muestra retenida tiene menos de 15 ms y el destino
+  combinado sigue dentro del área. Invertir el movimiento, parar, reiniciar el
+  modo o recibir un paso sintético descarta el acumulado. La retirada por
+  quietud sigue tras 700 ms sin movimiento, con comprobaciones cada 350 ms.
 - En paquetes que contienen `com.dts.freefire` o `com.garena.game.ffi`, se utiliza
   su política específica de Free Fire: contacto continuo, ancla fija y límites
   finitos de coordenadas **±666 666**. No reinicia al cruzar el área ni durante
@@ -356,6 +386,12 @@ La política depende del paquete del juego:
   de esa ganancia y se resuelve la posición con iteraciones acotadas. Esto evita
   el residuo de una pareja de entradas opuestas y la dependencia de su partición,
   conservando la curva local; los flicks grandes cambian respecto de Euler.
+  En la inversión de la integral se puede terminar tras el paso de Newton
+  cuando la posición normalizada es de hasta cuatro unidades en valor absoluto
+  y 64 veces el cuadrado del paso no supera la tolerancia. La segunda derivada
+  de la integral está acotada por seis. El error residual en aritmética exacta
+  es como máximo tres veces el cuadrado del paso. El atajo requiere un candidato
+  estrictamente dentro del intervalo. El resto conserva la verificación iterativa.
   El eje Y conserva su ganancia lineal. La región personalizada no interviene en
   esta política. Se conserva la lectura de perfiles guardados con la opción de
   compensación alternativa. Al guardarlos de nuevo, se omite dicho ajuste.
@@ -516,6 +552,14 @@ vacía. `snapshot()` no realiza IO. Una lease de demanda de tres segundos suspen
 los dumps cuando no quedan consumidores. La primera petición tras reposo debe
 esperar un contexto nuevo antes de habilitar entrada.
 
+En la ruta síncrona por `memfd`, el lector de `WindowDumpBuffer` reutiliza
+hasta 512 KiB de bytes y 512 Ki unidades UTF-16 por instancia. El indicador
+de operación activa protege el lector hasta que termina el trabajo, incluso
+si el consumidor agota el plazo. Los documentos mayores usan almacenamiento
+temporal dentro del mismo límite de consulta. La decodificación rechaza UTF-8
+inválido en cualquier punto del documento y limpia los dos tramos usados al
+terminar, incluso tras un error. La ruta por pipe conserva su lector propio.
+
 `DumpCompletion` publica cada consulta únicamente después de terminar el lector
 del pipe y el escritor Binder, y de liberar el indicador de operación activa.
 La aceptación del escritor se comprueba tras esa barrera; un contador de tareas
@@ -530,6 +574,15 @@ Se conservan únicamente paquete, UID, hashes locales, tipos, foco, orden y marc
 Los títulos, vistas y dumps completos no se publican. Un marco de ventana no prueba
 su área interna de contenido; se marca explícitamente cuando ambas coinciden por
 falta de información verificable.
+
+En inventarios de al menos 65 536 caracteres, `WindowDumpParser` puede omitir
+el historial de diagnóstico al evaluar las expresiones regulares. Antes de
+acortar el texto verifica el límite de tamaño sobre la entrada completa y
+busca en todo el sufijo los marcadores `mGlobalConfiguration=` y
+`mTopFocusedDisplayId=`. Si reaparece cualquiera, conserva el texto completo
+para que las reglas de unicidad y de inicio de línea resuelvan el caso. El corte
+conserva la línea entera de pantalla enfocada. La consulta independiente de
+pantallas, la comprobación de foco por evento y los plazos permanecen iguales.
 
 Todas las superposiciones de producción usan `TYPE_APPLICATION_OVERLAY` y el
 permiso estándar `SYSTEM_ALERT_WINDOW`, tanto en el teléfono como en pantallas
@@ -811,6 +864,36 @@ sobre la misma sesión, paquete, UID y pantalla originales cuando el contexto vu
 a estar confirmado. La política de recuperación de foco mantiene ese seguimiento
 durante la pausa y coordina los intentos con el final de la liberación; no arma
 una sesión ni reproduce entradas mantenidas.
+
+`firstBackendTouchFailure` conserva el primer intento fallido y el último toque
+confirmado de esa sesión. Distingue el rechazo del framework, la excepción de
+inyección, la pérdida de la respuesta del worker y un rechazo del laboratorio.
+La consulta de foco utilizada por el diagnóstico y el cálculo de percentiles se
+ejecutan fuera del bloqueo del supervisor. Cada MOVE conserva su comprobación
+de admisión y respuesta del worker.
+
+El inyector actualiza el estado admitido antes de confirmar el resultado.
+El supervisor consume los 37 bytes de la respuesta táctil con `readFully`
+en el mismo búfer del comando ya enviado. Verifica cabecera, generación,
+sesión y código antes de publicar los tiempos. Una lectura incompleta no
+puede reutilizar el resultado anterior. El protocolo de teclado es independiente.
+En un éxito ordinario escribe la traza de transición después de enviar la
+respuesta. La hora de fin se captura antes del envío. En rechazos, excepciones
+y pruebas de fallo escribe el diagnóstico antes de contestar. Se conserva una
+respuesta por operación y el supervisor sigue registrándola en el journal.
+La validación de coordenadas consulta los contactos previos solo si el punto
+sale de pantalla. Para admitirlo exige la cámara 9 en modo continuo, valores
+finitos dentro del límite y continuidad del gesto. La excepción para el CANCEL
+de recuperación requiere autorización del journal.
+
+`backendDownTiming` y `backendMoveTiming` describen envíos ordinarios aceptados.
+Conservan la primera y la peor operación de cada tipo por separado. El primero
+incluye los últimos 64 DOWN en `recent` y excluye POINTER_DOWN. El segundo
+incluye los últimos 64 MOVE de al menos 12 ms en `recentSlow`.
+`focusStartedElapsedNanos` usa el mismo reloj transcurrido que el worker y
+las consultas de ventanas. Para relacionar un envío con el receptor se emplean
+el orden y los tiempos de evento en milisegundos de actividad del sistema.
+No se restan marcas absolutas de relojes distintos.
 
 La prueba de tres contactos en InputLab confirmó el cierre con el mismo guardian y
 la misma sesión cuando Android rechazó el CANCEL adicional: `cancelAdmitted=false`

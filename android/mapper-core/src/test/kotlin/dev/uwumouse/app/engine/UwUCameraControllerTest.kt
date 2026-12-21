@@ -48,6 +48,7 @@ class UwUCameraControllerTest {
         var now=1000L
         var rejectUp=false
         var rejectDown=false
+        var rejectMove=false
         var rejectCancel=false
         val frames=mutableListOf<TouchFrame>()
         val composer=TouchComposer({now},{ frame ->
@@ -55,6 +56,7 @@ class UwUCameraControllerTest {
             when(frame.action and 255) {
                 TouchComposer.UP,TouchComposer.POINTER_UP -> !rejectUp
                 TouchComposer.DOWN,TouchComposer.POINTER_DOWN -> !rejectDown
+                TouchComposer.MOVE -> !rejectMove
                 TouchComposer.CANCEL -> !rejectCancel
                 else -> true
             }
@@ -68,7 +70,180 @@ class UwUCameraControllerTest {
         }
     }
 
-    @Test fun genericFirstSampleCreatesFingerThenUsesIndependentLinearGainAndInversion() {
+    @Test fun freeFireBatchedReversalDeliversTheTurningPointAndTheOriginalEndpoint() {
+        val directions=listOf(24f to 0f,-24f to 0f,0f to 24f,0f to -24f,24f to -24f)
+        for((dx,dy) in directions) {
+            val h=Harness(freeFire=true)
+            assertTrue(h.composer.beginMoveBatch())
+            repeat(8) { assertTrue(h.controller.motion(dx,dy)) }
+            val turn=h.camera()
+            assertEquals(listOf(TouchComposer.DOWN),h.frames.map { it.action })
+            repeat(8) { assertTrue(h.controller.motion(-dx,-dy)) }
+            assertTrue(h.composer.endMoveBatch())
+            assertEquals(listOf(TouchComposer.DOWN,TouchComposer.MOVE,TouchComposer.MOVE),h.frames.map { it.action })
+            val (down,turningFrame,returned)=h.frames
+            assertEquals(turn.x,turningFrame.xs.single(),0f)
+            assertEquals(turn.y,turningFrame.ys.single(),0f)
+            assertArrayEquals(down.xs,returned.xs,0f)
+            assertArrayEquals(down.ys,returned.ys,0f)
+            assertTrue(h.frames.all { it.ids.single()==turn.id && it.downTime==down.downTime })
+            assertEquals(1L,h.composer.cameraTurnCheckpoints)
+        }
+    }
+
+    @Test fun fineReturnPreservesTheActualPeakAndTheDownAtLowSensitivity() {
+        for(direction in listOf(-1f,1f)) {
+            val h=Harness(true,MappingGeometry(2316f,1080f,sensitivityX=.05f,sensitivityY=.05f))
+            assertTrue(h.composer.beginMoveBatch())
+            repeat(40) { assertTrue(h.controller.motion(direction,direction)) }
+            val peak=h.camera()
+            repeat(40) { assertTrue(h.controller.motion(-direction,-direction)) }
+            assertTrue(h.composer.endMoveBatch())
+            assertEquals(listOf(TouchComposer.DOWN,TouchComposer.MOVE,TouchComposer.MOVE),h.frames.map { it.action })
+            assertEquals(peak.x,h.frames[1].xs.single(),0f)
+            assertEquals(peak.y,h.frames[1].ys.single(),0f)
+            assertArrayEquals(h.frames.first().xs,h.frames.last().xs,0f)
+            assertArrayEquals(h.frames.first().ys,h.frames.last().ys,0f)
+        }
+    }
+
+    @Test fun fineNoiseCannotSpendTheCheckpointOrSurviveAnExplicitFlush() {
+        val h=Harness(true)
+        assertTrue(h.composer.beginMoveBatch())
+        assertTrue(h.controller.motion(0f,10f))
+        repeat(10) {
+            assertTrue(h.controller.motion(0f,-.125f))
+            assertTrue(h.controller.motion(0f,.125f))
+        }
+        assertTrue(h.controller.motion(0f,-.125f))
+        val endpoint=h.camera()
+        assertTrue(h.composer.flushMoveBatch())
+        assertEquals(endpoint.y,h.frames.last().ys.single(),0f)
+        assertTrue(h.controller.motion(0f,-.125f))
+        assertTrue(h.composer.endMoveBatch())
+        assertEquals(0L,h.composer.cameraTurnCheckpoints)
+        assertEquals(3,h.frames.size)
+    }
+
+    @Test fun joystickMovementBetweenFineCameraSamplesKeepsThePeakAndTheLatestStickPosition() {
+        val h=Harness(true)
+        assertTrue(h.composer.begin("joystick",200f,400f))
+        assertTrue(h.composer.beginMoveBatch())
+        assertTrue(h.controller.motion(0f,8f))
+        val peak=h.camera()
+        repeat(4) { step ->
+            assertTrue(h.controller.motion(0f,-.125f))
+            assertTrue(h.composer.move("joystick",201f+step,400f))
+        }
+        assertTrue(h.composer.endMoveBatch())
+        val moves=h.frames.filter { it.action==TouchComposer.MOVE }
+        assertEquals(2,moves.size)
+        assertEquals(peak.y,moves.first().ys.last(),0f)
+        assertEquals(204f,moves.last().xs.first(),0f)
+        assertEquals(h.camera().y,moves.last().ys.last(),0f)
+    }
+
+    @Test fun fineReversalCancellationUsesThePeakEvenWithHeldContacts() {
+        val h=Harness(true)
+        assertTrue(h.composer.begin("joystick",200f,400f))
+        assertTrue(h.composer.beginMoveBatch())
+        assertTrue(h.controller.motion(0f,8f))
+        val peak=h.camera()
+        assertTrue(h.controller.motion(0f,-.125f))
+        h.rejectMove=true
+        assertFalse(h.controller.motion(0f,-.125f))
+        val cancel=h.frames.last()
+        assertEquals(TouchComposer.CANCEL,cancel.action)
+        assertArrayEquals(floatArrayOf(400f,peak.y),cancel.ys,0f)
+        assertTrue(h.composer.paused)
+    }
+
+    @Test fun freeFireMonotonicMotionAndMinorSteeringNoiseKeepOneMovePerDrain() {
+        val h=Harness(freeFire=true)
+        for(withNoise in listOf(false,true)) {
+            assertTrue(h.composer.beginMoveBatch())
+            val before=h.frames.count { it.action==TouchComposer.MOVE }
+            repeat(64) { index ->
+                val wobble=if(!withNoise) 0f else if(index%2==0) .05f else -.05f
+                assertTrue(h.controller.motion(wobble,6f))
+            }
+            assertTrue(h.composer.endMoveBatch())
+            assertEquals(before+1,h.frames.count { it.action==TouchComposer.MOVE })
+        }
+        assertEquals(0L,h.composer.cameraTurnCheckpoints)
+    }
+
+    @Test fun freeFireRapidAlternationCanAddOnlyOneMovePerDrain() {
+        val h=Harness(freeFire=true)
+        for(drain in 1..2) {
+            val before=h.frames.count { it.action==TouchComposer.MOVE }
+            assertTrue(h.composer.beginMoveBatch())
+            repeat(64) { assertTrue(h.controller.motion(if(it%2==0) 8f else -8f,0f)) }
+            assertTrue(h.composer.endMoveBatch())
+            assertEquals(before+2,h.frames.count { it.action==TouchComposer.MOVE })
+            assertEquals(drain.toLong(),h.composer.cameraTurnCheckpoints)
+        }
+    }
+
+    @Test fun freeFireTurnCheckpointKeepsHeldContactsAndDiscardDoesNotReplayPendingMotion() {
+        val h=Harness(freeFire=true)
+        assertTrue(h.composer.begin("joystick",300f,700f))
+        assertTrue(h.composer.begin("fire",900f,900f))
+        val held=h.composer.snapshot()
+        assertTrue(h.composer.beginMoveBatch())
+        assertTrue(h.controller.motion(16f,8f))
+        val turn=h.camera()
+        assertTrue(h.controller.motion(-16f,-8f))
+        val checkpoint=h.frames.last()
+        assertEquals(TouchComposer.MOVE,checkpoint.action)
+        val cameraIndex=checkpoint.ids.indexOf(turn.id)
+        assertEquals(turn.x,checkpoint.xs[cameraIndex],0f)
+        assertEquals(turn.y,checkpoint.ys[cameraIndex],0f)
+        for(contact in held) {
+            val index=checkpoint.ids.indexOf(contact.id)
+            assertEquals(contact.x,checkpoint.xs[index],0f)
+            assertEquals(contact.y,checkpoint.ys[index],0f)
+        }
+        h.composer.discardMoveBatch()
+        assertEquals(held+turn,h.composer.snapshot())
+        assertTrue(h.composer.endMoveBatch())
+        assertEquals(checkpoint,h.frames.last())
+        assertTrue(h.composer.cancelAll())
+        assertArrayEquals(checkpoint.ids,h.frames.last().ids)
+        assertArrayEquals(checkpoint.xs,h.frames.last().xs,0f)
+        assertArrayEquals(checkpoint.ys,h.frames.last().ys,0f)
+    }
+
+    @Test fun rejectedTurnCheckpointCancelsAndNeverSubmitsTheReturnSample() {
+        for(rejectCancel in listOf(false,true)) {
+            val h=Harness(freeFire=true)
+            assertTrue(h.composer.beginMoveBatch())
+            assertTrue(h.controller.motion(16f,8f))
+            h.rejectMove=true
+            h.rejectCancel=rejectCancel
+            assertFalse(h.controller.motion(-16f,-8f))
+            assertEquals(listOf(TouchComposer.DOWN,TouchComposer.MOVE,TouchComposer.CANCEL),h.frames.map { it.action })
+            assertEquals(rejectCancel,h.composer.releaseUnverified)
+            assertEquals(0L,h.composer.cameraTurnCheckpoints)
+            assertFalse(h.composer.endMoveBatch())
+            assertFalse(h.controller.motion(-16f,-8f))
+            assertEquals(3,h.frames.size)
+        }
+    }
+
+    @Test fun syntheticMotionDoesNotSpendThePhysicalTurnCheckpoint() {
+        val h=Harness(freeFire=true)
+        h.startAtAnchor()
+        val before=h.frames.size
+        assertTrue(h.composer.beginMoveBatch())
+        assertTrue(h.controller.motion(0f,16f))
+        assertTrue(h.controller.syntheticMotion(-16f*h.geometry.sensitivityY))
+        assertTrue(h.composer.endMoveBatch())
+        assertEquals(before,h.frames.size)
+        assertEquals(0L,h.composer.cameraTurnCheckpoints)
+    }
+
+    @Test fun genericFirstOvershootOnlyCreatesFingerThenUsesIndependentLinearGainAndInversion() {
         val h=Harness(geometry=MappingGeometry(1000f,2000f,sensitivityX=.7f,sensitivityY=.35f,invertY=true))
         assertTrue(h.frames.isEmpty())
         assertTrue(h.controller.motion(400f,200f))
@@ -80,13 +255,42 @@ class UwUCameraControllerTest {
         assertEquals(0L,h.controller.restarts)
     }
 
-    @Test fun edgeReleaseDiscardsOverflowAndCooldownSamplesAndSchedulesDownWithoutNewInput() {
+    @Test fun genericColdFlickReturnsToDownEvenWhenBothReportsShareOneDrain() {
+        for(gain in listOf(.05f,.7f,1f,3.25f)) for(batched in listOf(false,true)) {
+            val h=Harness(geometry=MappingGeometry(1000f,2000f,sensitivityX=gain,sensitivityY=.35f,invertY=true))
+            if(batched) assertTrue(h.composer.beginMoveBatch())
+            assertTrue(h.controller.motion(30f,20f))
+            assertTrue(h.controller.motion(-30f,-20f))
+            if(batched) assertTrue(h.composer.endMoveBatch())
+            assertEquals(listOf(TouchComposer.DOWN,TouchComposer.MOVE,TouchComposer.MOVE),h.frames.map { it.action })
+            val (down,peak,returned)=h.frames
+            assertEquals(690f+30f*gain,peak.xs.single(),0f)
+            assertEquals(853f,peak.ys.single(),0f)
+            assertArrayEquals(down.xs,returned.xs,0f)
+            assertArrayEquals(down.ys,returned.ys,0f)
+            assertEquals(0L,h.controller.restarts)
+        }
+    }
+
+    @Test fun genericColdDownFailureAndSyntheticStartDoNotSendPhysicalMotion() {
+        val failed=Harness()
+        failed.rejectDown=true
+        assertFalse(failed.controller.motion(10f,-20f))
+        assertFalse(failed.frames.any { it.action==TouchComposer.MOVE })
+        val synthetic=Harness()
+        assertTrue(synthetic.controller.syntheticMotion(12f))
+        assertEquals(listOf(TouchComposer.DOWN),synthetic.frames.map { it.action })
+        assertTrue(synthetic.controller.syntheticMotion(12f))
+        assertEquals(872f,synthetic.camera().y,0f)
+    }
+
+    @Test fun edgeReleaseDiscardsOverflowAndReversedCooldownAndSchedulesDownWithoutNewInput() {
         val h=Harness()
         assertTrue(h.controller.motion(1f,0f))
         assertTrue(h.controller.motion(500f,0f))
         val up=h.frames.last()
         assertEquals(TouchComposer.UP,up.action)
-        assertEquals(1190f,up.xs.single(),0f)
+        assertEquals(1191f,up.xs.single(),0f)
         assertTrue(h.composer.snapshot().isEmpty())
         assertEquals(1L,h.controller.restarts)
         h.now=1005L
@@ -94,13 +298,81 @@ class UwUCameraControllerTest {
         assertEquals(10L,h.controller.nextWakeupDelayMillis)
         h.now=1014L
         assertTrue(h.controller.motion(-200f,-20f))
-        assertEquals(2,h.frames.size)
+        assertEquals(listOf(TouchComposer.DOWN,TouchComposer.MOVE,TouchComposer.UP),h.frames.map { it.action })
         h.now=1015L
         assertTrue(h.controller.dispatchTimers())
         assertEquals(TouchComposer.DOWN,h.frames.last().action)
         assertEquals(690f,h.camera().x,0f);assertEquals(860f,h.camera().y,0f)
         assertTrue(h.controller.motion(3f,-2f))
         assertEquals(693f,h.camera().x,0f);assertEquals(858f,h.camera().y,0f)
+    }
+
+    @Test fun edgeRestartPreservesFreshMotionOnlyWithAContinuingReport() {
+        for(useTimer in listOf(false,true)) {
+            val h=Harness()
+            assertTrue(h.controller.motion(250f,0f))
+            assertTrue(h.controller.motion(12f,0f))
+            assertEquals(TouchComposer.UP,h.frames.last().action)
+            for(t in listOf(1004L,1008L,1012L)) {
+                h.now=t
+                assertTrue(h.controller.motion(2f,0f))
+                assertTrue(h.composer.snapshot().isEmpty())
+            }
+            if(useTimer) {
+                h.now=1015
+                assertTrue(h.controller.dispatchTimers())
+                assertEquals(690f,h.camera().x,0f)
+                assertEquals(TouchComposer.DOWN,h.frames.last().action)
+            }
+            // Admission may occupy several milliseconds after the 15 ms timer.
+            // The first pending report is old, but motion remained continuous.
+            h.now=if(useTimer) 1020 else 1016
+            assertTrue(h.controller.motion(2f,0f))
+            assertEquals(698f,h.camera().x,0f)
+            assertTrue(h.controller.motion(-8f,0f))
+            assertEquals(690f,h.camera().x,0f)
+            assertEquals(1L,h.controller.restarts)
+        }
+    }
+
+    @Test fun genericOneEdgeRoundTripPreservesNetTravelAcrossRates() {
+        for(rate in listOf(125,250,500,1000)) {
+            val h=Harness(geometry=MappingGeometry(1000f,2000f,sensitivityX=.7f))
+            for(direction in listOf(1f,-1f)) repeat(500) {
+                assertTrue(h.controller.dispatchTimers())
+                assertTrue(h.controller.motion(direction,0f))
+                h.now+=1000/rate
+            }
+            assertTrue(h.composer.end(MappingEngine.CAMERA_OWNER))
+            val edges=h.frames.filter { it.action!=TouchComposer.MOVE }
+            assertEquals(listOf(TouchComposer.DOWN,TouchComposer.UP,TouchComposer.DOWN,TouchComposer.UP),
+                edges.map { it.action })
+            assertTrue(edges[2].eventTime-edges[1].eventTime>=15L)
+            val net=edges.chunked(2).sumOf { (down,up) -> up.xs.single().toDouble()-down.xs.single() }
+            assertEquals("net displacement at $rate Hz",0.0,net,.0001)
+            assertEquals(1L,h.controller.restarts)
+        }
+    }
+
+    @Test fun staleReversedOversizedOrSyntheticRestartCannotMoveTheFreshFinger() {
+        for(case in listOf("stale","reverse","oversized","synthetic","reset","orthogonal","stopped")) {
+            val h=Harness()
+            assertTrue(h.controller.motion(250f,0f))
+            assertTrue(h.controller.motion(12f,0f))
+            h.now=1005
+            assertTrue(h.controller.motion(if(case=="oversized") 300f else 8f,0f))
+            if(case=="stopped") assertTrue(h.controller.motion(0f,0f))
+            if(case=="reset") h.controller.activate()
+            h.now=1015
+            assertTrue(h.controller.dispatchTimers())
+            if(case!="reset") assertEquals(690f,h.camera().x,0f)
+            h.now=if(case=="stale") 1020 else 1016
+            val dx=when(case) { "reverse" -> -2f; "synthetic","orthogonal" -> 0f; else -> 2f }
+            if(case=="synthetic") assertTrue(h.controller.syntheticMotion(2f))
+            else assertTrue(h.controller.motion(dx,2f))
+            assertEquals(case,690f+dx,h.camera().x,0f)
+            assertEquals(case,862f,h.camera().y,0f)
+        }
     }
 
     @Test fun genericIdleRetiresOnlyCameraAfterSevenHundredMillisecondsEvenWhileFireRemainsHeld() {
@@ -167,7 +439,7 @@ class UwUCameraControllerTest {
         assertTrue(h.controller.dispatchTimers())
         h.now=2050L
         assertTrue(h.controller.dispatchTimers())
-        assertEquals(1,h.frames.size)
+        assertEquals(listOf(TouchComposer.DOWN,TouchComposer.MOVE),h.frames.map { it.action })
         h.now=2400L
         assertTrue(h.controller.dispatchTimers())
         assertEquals(1L,h.controller.idleRetirements)
@@ -186,10 +458,11 @@ class UwUCameraControllerTest {
         assertTrue(h.controller.dispatchTimers())
         assertNull(h.controller.nextWakeupDelayMillis)
         assertTrue(h.composer.snapshot().isEmpty())
-        assertEquals(2,h.frames.size)
+        assertEquals(listOf(TouchComposer.DOWN,TouchComposer.MOVE,TouchComposer.UP),h.frames.map { it.action })
         h.controller.activate()
         assertTrue(h.controller.motion(100f,0f))
-        assertEquals(690f,h.camera().x,0f)
+        assertEquals(690f,h.frames[h.frames.lastIndex-1].xs.single(),0f)
+        assertEquals(790f,h.camera().x,0f)
         assertEquals(1L,h.controller.restarts)
     }
 
@@ -225,6 +498,81 @@ class UwUCameraControllerTest {
                 }
                 assertEquals(0L,h.controller.restarts)
             }
+        }
+    }
+
+    @Test fun prolongedFreeFireSwipesAndAbruptReturnsMatchTheDownAcrossGainsAndBatchSizes() {
+        for(gain in listOf(.01f,.05f,.7f,1f,3.25f,20f)) {
+            for(rate in listOf(125,250,500,1000)) {
+                val h=Harness(true,MappingGeometry(2316f,1080f,sensitivityX=gain,
+                    sensitivityY=gain,invertX=rate==500,invertY=rate==250))
+                assertTrue(h.composer.begin("joystick",350f,770f,preferredId=0))
+                val held=h.composer.snapshot().single()
+                // Eight seconds of unit steps on both axes. Packet grouping varies,
+                // and the return is much faster than the outward path.
+                val samples=rate*8
+                for(direction in listOf(1f,-1f)) {
+                    for((step,group) in listOf(1 to 17,40 to 5)) {
+                        var left=samples/step
+                        val dx=if(step==1) direction else -direction*step
+                        while(left>0) {
+                            val count=minOf(group,left)
+                            assertTrue(h.composer.beginMoveBatch())
+                            repeat(count) { assertTrue(h.controller.motion(dx,-dx)) }
+                            assertTrue(h.composer.endMoveBatch())
+                            left-=count
+                        }
+                    }
+                    val message="gain=$gain rate=$rate direction=$direction"
+                    assertEquals(message,h.geometry.cameraX,h.camera().x,0f)
+                    assertEquals(message,h.geometry.cameraY,h.camera().y,0f)
+                    assertEquals(message,held,h.composer.snapshot().first())
+                    assertEquals(message,0L,h.controller.restarts)
+                    assertEquals(message,1,h.frames.count { it.action and 255==TouchComposer.POINTER_DOWN })
+                }
+            }
+        }
+    }
+
+    @Test fun freeFireS22PairedReportsReturnInTheEmittedFrameAfterEveryReversal() {
+        // Replay integer UHID ramps. In particular 1500/1000 alternates one and two counts.
+        val ramps=listOf(Triple(48,4,85),Triple(120,4,35),Triple(60,60,8),
+            Triple(180,60,32),Triple(1500,1000,3))
+        for(gain in listOf(.05f,.7f,.73f,3.25f,20f)) for((total,count,pairs) in ramps) {
+            val h=Harness(true,MappingGeometry(3088f,1440f,cameraX=2094.667f,cameraY=618.667f,
+                sensitivityX=gain,sensitivityY=gain))
+            repeat(pairs) { pair ->
+                val sign=if(pair%2==0) 1 else -1
+                val firstFrame=h.frames.size
+                var index=0
+                while(index<2*count) {
+                    // Some drains span the change of direction, others finish on the peak.
+                    val length=minOf(2*count-index,1+(pair*3+index)%11)
+                    assertTrue(h.composer.beginMoveBatch())
+                    repeat(length) {
+                        val i=index%count
+                        val delta=(i+1)*total/count-i*total/count
+                        val direction=if(index<count) sign else -sign
+                        assertTrue(h.controller.motion((direction*delta).toFloat(),0f))
+                        index++
+                    }
+                    assertTrue(h.composer.endMoveBatch())
+                }
+                val down=h.frames.first()
+                val last=h.frames.last()
+                val context="gain=$gain total=$total reports=$count pair=$pair"
+                assertEquals(context,TouchComposer.DOWN,down.action)
+                assertTrue(context,(firstFrame until h.frames.lastIndex).any { i ->
+                    val frame=h.frames[i]
+                    frame.action==TouchComposer.MOVE && (frame.xs.single()-down.xs.single())*sign>0
+                })
+                assertEquals(context,TouchComposer.MOVE,last.action)
+                assertArrayEquals(context,down.ids,last.ids)
+                assertArrayEquals(context,down.xs,last.xs,0f)
+                assertArrayEquals(context,down.ys,last.ys,0f)
+            }
+            assertEquals(1,h.frames.count { it.action==TouchComposer.DOWN })
+            assertEquals(0L,h.controller.restarts)
         }
     }
 
@@ -382,11 +730,13 @@ class UwUCameraControllerTest {
     @Test fun anchorsAreDeterministicAndSyntheticPixelsBypassPhysicalGain() {
         val generic=Harness()
         assertTrue(generic.controller.motion(1f,0f))
-        assertEquals(690f,generic.camera().x,0f);assertEquals(860f,generic.camera().y,0f)
+        assertEquals(690f,generic.frames.first().xs.single(),0f)
+        assertEquals(691f,generic.camera().x,0f);assertEquals(860f,generic.camera().y,0f)
         assertTrue(generic.composer.end(MappingEngine.CAMERA_OWNER))
         generic.controller.activate()
         assertTrue(generic.controller.motion(1f,0f))
-        assertEquals(690f,generic.camera().x,0f);assertEquals(860f,generic.camera().y,0f)
+        assertEquals(690f,generic.frames[generic.frames.lastIndex-1].xs.single(),0f)
+        assertEquals(691f,generic.camera().x,0f);assertEquals(860f,generic.camera().y,0f)
         val ff=Harness(freeFire=true,geometry=MappingGeometry(1000f,2000f,
             sensitivityX=4f,sensitivityY=3f,invertY=true))
         ff.startAtAnchor()
