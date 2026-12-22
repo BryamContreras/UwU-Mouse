@@ -2,6 +2,17 @@
 
 The complete historical notes in Spanish are preserved in [CHANGELOG.es.md](CHANGELOG.es.md).
 
+## 0.3.23+75 — 2026-12-22
+
+Changes since the public 0.3.8 release.
+
+- Camera turns retain fractional movement during sustained input. Capture and injection do less work, and the mapper handles incoming events while Android queries game windows.
+- The standard Free Fire camera retains horizontal compensation. New tests cover return accuracy, reversals and sensitivity. Diagnostics measure capture, queueing and injection acknowledgements separately.
+- Session recovery after a window or focus change checks that previous contacts have been released before mapping resumes.
+- Profiles can be duplicated, values can be adjusted one step at a time and mapped keys work with the cursor visible. Bubble placement has improved on DeX.
+
+To update from 0.3.4 or later with the same signing certificate, close the session and the engine, install the matching APK over the existing app and reactivate the engine. For older versions, see the [migration guide](docs/MIGRATION_0_3_4.md).
+
 ## 0.3.14+53 — unreleased
 
 - Add an opt-in “Optimización Mejorada FreeFire” camera setting to each profile. Its horizontal positional compensation uses application density and preserves fractional motion without temporal filtering. The existing camera path and precision aim retain their behavior.

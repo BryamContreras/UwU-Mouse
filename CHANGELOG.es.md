@@ -1,5 +1,16 @@
 # Cambios de UwU Mouse
 
+## 0.3.23+75 — 2026-12-22
+
+Cambios desde la versión pública 0.3.8.
+
+- La cámara conserva las fracciones de movimiento durante giros prolongados. Se redujo el trabajo de captura e inyección y se ajustó el procesamiento de entradas mientras Android consulta las ventanas del juego.
+- La cámara estándar de Free Fire conserva la compensación horizontal. Se añadieron pruebas de retorno, inversión y sensibilidad, además de mediciones separadas de captura, cola y confirmación de inyección.
+- Se mejoró la recuperación al cambiar de ventana o perder el foco. El motor comprueba que los contactos anteriores se hayan liberado antes de reanudar el mapeo.
+- Se pueden duplicar perfiles, ajustar valores paso a paso y usar las teclas asignadas con el cursor visible. Se mejoró la posición de la burbuja en DeX.
+
+Para actualizar desde 0.3.4 o posterior con la misma firma, cierra la sesión y el motor, instala el APK de tu arquitectura sobre la aplicación actual y vuelve a activar el motor. Para versiones anteriores, consulta la [guía de migración](docs/MIGRACION_0_3_4.md).
+
 ## 0.3.14+53 — en validación
 
 - Se añade «Optimización Mejorada FreeFire» a los ajustes de cámara del perfil, desactivada por defecto. Aplica una compensación horizontal por posición y densidad, con acumulación de fracciones y sin filtros temporales; el modo anterior y Mira precisa conservan su comportamiento.
